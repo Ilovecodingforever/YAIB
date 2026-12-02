@@ -8,7 +8,7 @@ import gin
 from pytorch_lightning import seed_everything
 
 from icu_benchmarks.constants import RunMode
-from icu_benchmarks.data.split_process_data import preprocess_data
+from icu_benchmarks.data.split_process_data import preprocess_data, preprocess_mixed_frequency_data
 from icu_benchmarks.data.target_transform import TargetTransform
 from icu_benchmarks.models.train import train_common
 from icu_benchmarks.models.utils import JsonResultLoggingEncoder
@@ -18,6 +18,7 @@ from icu_benchmarks.paired_inference import (
     checkpoint_file,
     fold_result_is_valid,
     source_run_from_dir,
+    resolve_gin_value,
     validate_source_run,
 )
 from icu_benchmarks.run_utils import aggregate_results, log_full_line
@@ -49,6 +50,7 @@ def execute_repeated_cv(
     wandb: bool = False,
     complete_train: bool = False,
     paired_fold_eval: bool = False,
+    frequency_data_dirs: Optional[dict[str, Path]] = None,
 ) -> float:
     """Preprocesses data and trains a model for each fold.
 
@@ -93,6 +95,8 @@ def execute_repeated_cv(
     if not paired_fold_eval and not cv_folds_to_train:
         cv_folds_to_train = cv_folds
     source_transform = TargetTransform.load(source_dir) if load_weights and mode == RunMode.regression else None
+    if frequency_data_dirs is not None and (complete_train or generate_cache or load_cache):
+        raise ValueError("Mixed-frequency mode does not support complete training or preprocessing caches yet.")
     agg_loss = 0
     seed_everything(seed, reproducible)
     if complete_train:
@@ -118,23 +122,47 @@ def execute_repeated_cv(
                 checkpoint_file(paired_source_dir)
 
             start_time = datetime.now()
-            data, target_transform = preprocess_data(
-                data_dir,
-                seed=seed,
-                debug=debug,
-                load_cache=load_cache,
-                generate_cache=generate_cache,
-                cv_repetitions=cv_repetitions,
-                repetition_index=repetition,
-                train_size=train_size,
-                cv_folds=cv_folds,
-                fold_index=fold_index,
-                pretrained_imputation_model=pretrained_imputation_model,
-                runmode=mode,
-                complete_train=complete_train,
-                target_transform=source_transform,
-                split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
-            )
+            if frequency_data_dirs is None:
+                data, target_transform = preprocess_data(
+                    data_dir,
+                    seed=seed,
+                    debug=debug,
+                    load_cache=load_cache,
+                    generate_cache=generate_cache,
+                    cv_repetitions=cv_repetitions,
+                    repetition_index=repetition,
+                    train_size=train_size,
+                    cv_folds=cv_folds,
+                    fold_index=fold_index,
+                    pretrained_imputation_model=pretrained_imputation_model,
+                    runmode=mode,
+                    complete_train=complete_train,
+                    target_transform=source_transform,
+                    split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
+                )
+            else:
+                if mode != RunMode.classification:
+                    raise ValueError("Mixed-frequency mode currently supports classification only.")
+                data = preprocess_mixed_frequency_data(
+                    frequency_data_dirs,
+                    file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                    preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
+                    use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
+                    vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                    modality_mapping=_query_gin("preprocess.modality_mapping", {}),
+                    selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
+                    seed=seed,
+                    debug=debug,
+                    cv_repetitions=cv_repetitions,
+                    repetition_index=repetition,
+                    train_size=train_size,
+                    cv_folds=cv_folds,
+                    fold_index=fold_index,
+                    label=_query_gin("preprocess.label"),
+                    split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
+                    include_test_frequency=test_on == "test",
+                )
+                target_transform = None
             preprocess_time = datetime.now() - start_time
             start_time = datetime.now()
             agg_loss += train_common(
@@ -151,6 +179,7 @@ def execute_repeated_cv(
                 use_wandb=wandb,
                 train_only=complete_train,
                 target_transform=target_transform,
+                mixed_seed=seed + repetition * 1009 + fold_index * 9176,
             )
             train_time = datetime.now() - start_time
 
@@ -180,3 +209,10 @@ def execute_repeated_cv(
         )
 
     return agg_loss / (cv_repetitions_to_train * cv_folds_to_train)
+
+
+def _query_gin(name: str, default=None):
+    try:
+        return resolve_gin_value(gin.query_parameter(name))
+    except (KeyError, ValueError):
+        return default

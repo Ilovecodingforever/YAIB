@@ -27,6 +27,12 @@ from icu_benchmarks.data.loader import (
     PredictionPandasDataset,
     PredictionPolarsDataset,
 )
+from icu_benchmarks.data.mixed_frequency import (
+    MixedFrequencyData,
+    MixedFrequencyDataset,
+    MixedFrequencyPairSampler,
+    MixedFrequencyValidationSampler,
+)
 from icu_benchmarks.models import DLModel, MLModelClassifier, MLModelRegression
 from icu_benchmarks.models.utils import JSONMetricsLogger, save_config_file
 
@@ -73,6 +79,7 @@ def train_common(
     polars: bool = True,
     persistent_workers: bool = False,
     target_transform: Optional[TargetTransform] = None,
+    mixed_seed: int = 0,
 ):
     """Common wrapper to train all benchmarked models.
 
@@ -111,6 +118,7 @@ def train_common(
         dataset_names = {"train": "default", "val": "default", "test": "default"}
 
     logging.info(f"Training model: {model.__name__}.")
+    mixed_frequency = isinstance(data, MixedFrequencyData)
 
     dataset_classes: dict = {
         RunMode.imputation: ImputationPandasDataset,
@@ -126,22 +134,46 @@ def train_common(
     logging.info(f"Using dataset class: {dataset_class.__name__}.")
     logging.info(f"Logging to directory: {log_dir}.")
     save_config_file(log_dir)  # We save the operative config before and also after training
-    train_dataset = dataset_class(data, split=DataSplit.train, ram_cache=ram_cache, name=dataset_names.get("train", "default"))
-    reference_means = (
-        train_dataset.get_reference_means() if hasattr(train_dataset, "get_reference_means") else None
-    )
-    split_kwargs = {"reference_means": reference_means} if reference_means is not None else {}
-    val_dataset = dataset_class(
-        data,
-        split=DataSplit.val,
-        ram_cache=ram_cache,
-        name=dataset_names.get("val", "default"),
-        **split_kwargs,
-    )
-    train_dataset, val_dataset = (
-        assure_minimum_length(train_dataset),
-        assure_minimum_length(val_dataset),
-    )
+    train_sampler = None
+    val_sampler = None
+    if mixed_frequency:
+        train_views = {
+            frequency: dataset_class(
+                {DataSplit.train: view}, split=DataSplit.train, ram_cache=ram_cache, name=frequency
+            )
+            for frequency, view in data.train.items()
+        }
+        val_views = {
+            frequency: dataset_class(
+                {DataSplit.val: view}, split=DataSplit.val, ram_cache=ram_cache, name=frequency
+            )
+            for frequency, view in data.val.items()
+        }
+        train_dataset = MixedFrequencyDataset(train_views)
+        val_dataset = MixedFrequencyDataset(val_views)
+        train_sampler = MixedFrequencyPairSampler(train_dataset, seed=mixed_seed)
+        val_sampler = MixedFrequencyValidationSampler(val_dataset)
+        reference_means = None
+        split_kwargs = {}
+    else:
+        train_dataset = dataset_class(
+            data, split=DataSplit.train, ram_cache=ram_cache, name=dataset_names.get("train", "default")
+        )
+        reference_means = (
+            train_dataset.get_reference_means() if hasattr(train_dataset, "get_reference_means") else None
+        )
+        split_kwargs = {"reference_means": reference_means} if reference_means is not None else {}
+        val_dataset = dataset_class(
+            data,
+            split=DataSplit.val,
+            ram_cache=ram_cache,
+            name=dataset_names.get("val", "default"),
+            **split_kwargs,
+        )
+        train_dataset, val_dataset = (
+            assure_minimum_length(train_dataset),
+            assure_minimum_length(val_dataset),
+        )
     batch_size = min(batch_size, len(train_dataset), len(val_dataset))
 
     if not eval_only:
@@ -153,18 +185,22 @@ def train_common(
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=False if mixed_frequency else True,
+        sampler=train_sampler,
         num_workers=num_workers,
-        drop_last=True,
+        drop_last=False if mixed_frequency else True,
         persistent_workers=persistent_workers,
         pin_memory=not cpu,
     )
     val_loader = DataLoader(
         val_dataset,
-        batch_size=batch_size,
+        # ponytail: one validation sample per batch makes Lightning's existing
+        # batch mean exactly the patient/frequency mean required here.
+        batch_size=1 if mixed_frequency else batch_size,
         shuffle=False,
+        sampler=val_sampler,
         num_workers=num_workers,
-        drop_last=True,
+        drop_last=False if mixed_frequency else True,
         persistent_workers=persistent_workers,
         pin_memory=not cpu,
     )
@@ -252,23 +288,35 @@ def train_common(
         logging.info("Finished training full model.")
         save_config_file(log_dir)
         return 0
-    test_dataset = dataset_class(
-        data,
-        split=test_on,
-        name=dataset_names.get("test", "default"),
-        ram_cache=ram_cache,
-        **split_kwargs,
-    )
-    test_dataset = assure_minimum_length(test_dataset)
+    if mixed_frequency:
+        test_views = data.val if test_on == DataSplit.val else data.test
+        test_datasets = {
+            frequency: dataset_class(
+                {test_on: view}, split=test_on, ram_cache=ram_cache, name=frequency
+            )
+            for frequency, view in test_views.items()
+        }
+        test_dataset = MixedFrequencyDataset(test_datasets)
+        test_sampler = MixedFrequencyValidationSampler(test_dataset) if test_on == DataSplit.val else None
+    else:
+        test_dataset = dataset_class(
+            data,
+            split=test_on,
+            name=dataset_names.get("test", "default"),
+            ram_cache=ram_cache,
+            **split_kwargs,
+        )
+        test_dataset = assure_minimum_length(test_dataset)
     logging.info(f"Testing on {test_dataset.name}  with {len(test_dataset)} samples.")
     test_loader = (
         DataLoader(
             test_dataset,
-            batch_size=min(batch_size * 4, len(test_dataset)),
+            batch_size=1 if mixed_frequency else min(batch_size * 4, len(test_dataset)),
             shuffle=False,
+            sampler=test_sampler if mixed_frequency else None,
             num_workers=num_workers,
             pin_memory=not cpu,
-            drop_last=True,
+            drop_last=False if mixed_frequency else True,
             persistent_workers=persistent_workers,
         )
         if model.requires_backprop

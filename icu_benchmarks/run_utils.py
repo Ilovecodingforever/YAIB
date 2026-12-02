@@ -172,6 +172,12 @@ def build_parser() -> ArgumentParser:
         default=None,
         help="Target outc.parquet used only to stratify reference-based splits.",
     )
+    parser.add_argument(
+        "--mixed-frequency-dirs",
+        nargs="+",
+        metavar="FREQUENCY=PATH",
+        help="Mixed-frequency directories: 1h=PATH 5min=PATH 15min=PATH.",
+    )
     return parser
 
 
@@ -180,6 +186,10 @@ def parse_args(args: Sequence[str]) -> Namespace:
     parser = build_parser()
     parsed = parser.parse_args(args)
     parsed.eval = parsed.eval or parsed.command == "evaluate"
+    if parsed.mixed_frequency_dirs is not None:
+        parsed.mixed_frequency_dirs = _parse_mixed_frequency_dirs(parsed.mixed_frequency_dirs, parser)
+        if parsed.generate_cache or parsed.load_cache:
+            parser.error("mixed-frequency mode does not support preprocessing caches yet")
     paired_options_used = any(
         value is not None
         for value in (parsed.paired_source_seed, parsed.paired_source_data_dir, parsed.paired_run_dir)
@@ -200,6 +210,23 @@ def parse_args(args: Sequence[str]) -> Namespace:
     elif paired_options_used:
         parser.error("paired evaluation options require --paired-fold-eval")
     return parsed
+
+
+def _parse_mixed_frequency_dirs(values: Sequence[str], parser: ArgumentParser) -> dict[str, Path]:
+    expected = {"1h", "5min", "15min"}
+    result = {}
+    for value in values:
+        if "=" not in value:
+            parser.error(f"invalid mixed-frequency directory {value!r}; expected FREQUENCY=PATH")
+        frequency, path = value.split("=", 1)
+        if frequency not in expected:
+            parser.error(f"unknown mixed frequency {frequency!r}; expected 1h, 5min, or 15min")
+        if frequency in result:
+            parser.error(f"duplicate mixed frequency {frequency!r}")
+        result[frequency] = Path(path)
+    if set(result) != expected:
+        parser.error("--mixed-frequency-dirs requires exactly 1h, 5min, and 15min")
+    return result
 
 
 def create_run_dir(log_dir: Path, randomly_searched_params: str = None) -> Path:

@@ -29,6 +29,7 @@ from icu_benchmarks.data.preprocessor import (
 )
 
 from .constants import DataSegment, DataSplit, VarType
+from .mixed_frequency import MixedFrequencyData
 from .target_transform import TargetTransform
 
 
@@ -291,6 +292,222 @@ def preprocess_data(
     logging.info("Finished preprocessing.")
 
     return sanitized_data, preprocessor_instance.target_transform
+
+
+def preprocess_mixed_frequency_data(
+    frequency_data_dirs: dict[str, Path],
+    *,
+    file_names: dict[str, str],
+    preprocessor: type[PolarsClassificationPreprocessor],
+    use_static: bool,
+    vars: dict[str, str | list[str]],
+    modality_mapping: Optional[dict[str, list[str]]] = None,
+    selected_modalities: Optional[list[str]] = None,
+    seed: int = 42,
+    cv_repetitions: int = 5,
+    repetition_index: int = 0,
+    cv_folds: int = 5,
+    fold_index: int = 0,
+    debug: bool = False,
+    label: Optional[str] = None,
+    split_manifest_path: Optional[Path | str] = None,
+    include_test_frequency: bool = True,
+) -> MixedFrequencyData:
+    """Preprocess the three frequency views with one shared YAIB recipe."""
+    if set(frequency_data_dirs) != {"1h", "5min", "15min"}:
+        raise ValueError("Mixed-frequency data must contain exactly 1h, 5min, and 15min directories.")
+    if not include_test_frequency:
+        active_frequencies = ("1h", "5min")
+    else:
+        active_frequencies = ("1h", "5min", "15min")
+
+    vars = copy.deepcopy(vars)
+    file_names = dict(file_names)
+    if modality_mapping is None:
+        modality_mapping = {}
+    if selected_modalities is None:
+        selected_modalities = ["all"]
+    if not use_static:
+        file_names.pop(DataSegment.static, None)
+        vars.pop(DataSegment.static, None)
+    if isinstance(vars[VarType.label], list):
+        vars[VarType.label] = label or vars[VarType.label][0]
+    required_segments = [DataSegment.dynamic, DataSegment.outcome]
+    if use_static:
+        required_segments.append(DataSegment.static)
+    check_required_keys(vars, [VarType.group, VarType.sequence, VarType.label])
+    check_required_keys(file_names, required_segments)
+
+    raw_by_frequency: dict[str, dict[str, pl.DataFrame]] = {}
+    outcome_by_frequency: dict[str, pl.DataFrame] = {}
+    for frequency in active_frequencies:
+        data_dir = Path(frequency_data_dirs[frequency])
+        data = {segment: pl.read_parquet(data_dir / file_names[segment]) for segment in file_names}
+        _validate_mixed_outcome(data[DataSegment.outcome], vars, frequency)
+        sanitized = check_sanitize_data(data, vars)
+        if modality_mapping and selected_modalities not in (None, "all", ["all"]):
+            sanitized, vars = modality_selection(sanitized, modality_mapping, selected_modalities, vars)
+        raw_by_frequency[frequency] = sanitized
+        outcome_by_frequency[frequency] = sanitized[DataSegment.outcome]
+
+    group = vars[VarType.group]
+    label_name = vars[VarType.label]
+    canonical_outcomes = outcome_by_frequency["1h"].sort(group).select([group, label_name]).rows()
+    for frequency in active_frequencies[1:]:
+        observed = outcome_by_frequency[frequency].sort(group).select([group, label_name]).rows()
+        if observed != canonical_outcomes:
+            raise ValueError(f"Frequency {frequency!r} stay IDs or mortality labels do not match the 1-hour view.")
+
+    canonical_split = make_single_split_polars(
+        raw_by_frequency["1h"],
+        vars,
+        cv_repetitions=cv_repetitions,
+        repetition_index=repetition_index,
+        cv_folds=cv_folds,
+        fold_index=fold_index,
+        seed=seed,
+        debug=debug,
+        runmode=RunMode.classification,
+    )
+    split_by_frequency = {
+        "1h": canonical_split,
+        **{
+            frequency: _apply_mixed_split(raw_by_frequency[frequency], canonical_split, vars[VarType.group], vars)
+            for frequency in active_frequencies
+            if frequency != "1h"
+        },
+    }
+
+    if split_manifest_path is not None:
+        canonical_reference = outcome_by_frequency["1h"].sort(vars[VarType.group]).select(
+            [vars[VarType.group], vars[VarType.label]]
+        )
+        reference_identity = {
+            "path": str(Path(frequency_data_dirs["1h"]) / file_names[DataSegment.outcome]),
+            "sha256": hashlib.sha256(
+                json.dumps(canonical_reference.to_dict(as_series=False), sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest(),
+        }
+        write_split_manifest(
+            split_manifest_path,
+            canonical_split,
+            vars[VarType.group],
+            seed,
+            repetition_index,
+            fold_index,
+            reference_identity,
+        )
+
+    combined = {DataSplit.train: {}, DataSplit.val: {}, DataSplit.test: {}}
+    internal_vars = copy.deepcopy(vars)
+    internal_group = vars[VarType.group]
+    # ponytail: fitted statistics are row-weighted across frequencies; equal-
+    # frequency normalization would require a separate preprocessor extension.
+    for split in (DataSplit.train, DataSplit.val):
+        for segment in (DataSegment.dynamic, DataSegment.outcome, DataSegment.static):
+            if segment not in file_names:
+                continue
+            combined[split][segment] = pl.concat(
+                [
+                    _decorate_mixed_frame(
+                        split_by_frequency[frequency][split][segment],
+                        frequency,
+                        internal_group,
+                    )
+                    for frequency in ("1h", "5min")
+                ],
+                how="vertical_relaxed",
+            )
+
+    if include_test_frequency:
+        for segment in (DataSegment.dynamic, DataSegment.outcome, DataSegment.static):
+            if segment in file_names:
+                combined[DataSplit.test][segment] = _decorate_mixed_frame(
+                    split_by_frequency["15min"][DataSplit.test][segment],
+                    "15min",
+                    internal_group,
+                )
+    else:
+        # The existing preprocessor requires a test partition. Tuning never reads
+        # 15-minute data, so validation is used only as an interface placeholder.
+        # ponytail: this keeps the existing preprocessor contract; a future cache
+        # path can provide a dedicated non-15-minute temporary partition.
+        combined[DataSplit.test] = copy.deepcopy(combined[DataSplit.val])
+
+    internal_vars[VarType.group] = internal_group
+    preprocessor_instance = preprocessor(use_static_features=use_static)
+    processed = preprocessor_instance.apply(combined, internal_vars)
+    views: dict[str, dict[str, dict]] = {DataSplit.train: {}, DataSplit.val: {}, DataSplit.test: {}}
+    for split in (DataSplit.train, DataSplit.val, DataSplit.test):
+        frequencies_for_output = (
+            ("15min",)
+            if split == DataSplit.test and include_test_frequency
+            else ("1h", "5min")
+        )
+        for frequency in frequencies_for_output:
+            view = {}
+            for segment in (DataSegment.features, DataSegment.outcome):
+                frame = processed[split][segment]
+                code = {"1h": 0, "5min": 1, "15min": 2}[frequency]
+                if internal_group not in frame.columns:
+                    raise ValueError("Mixed preprocessing removed its temporary composite group column.")
+                view[segment] = (
+                    frame.filter(pl.col(internal_group).mod(3) == code)
+                    .with_columns(((pl.col(internal_group) - code) / 3).cast(pl.Int64).alias(internal_group))
+                    .sort([internal_group, *_time_sort_key(frame, vars)])
+                )
+            views[split][frequency] = view
+
+    if not include_test_frequency:
+        views[DataSplit.test] = {frequency: views[DataSplit.val][frequency] for frequency in ("1h", "5min")}
+    return MixedFrequencyData(views=views, test_frequency="15min")
+
+
+def _validate_mixed_outcome(outcome: pl.DataFrame, vars: dict, frequency: str) -> None:
+    group = vars[VarType.group]
+    label = vars[VarType.label]
+    if not isinstance(group, str) or not isinstance(label, str):
+        raise TypeError("Mixed-frequency classification requires string GROUP and LABEL variables.")
+    missing = {group, label} - set(outcome.columns)
+    if missing:
+        raise ValueError(f"Frequency {frequency!r} outcomes are missing columns: {sorted(missing)}")
+    if outcome[group].null_count() or outcome[label].null_count():
+        raise ValueError(f"Frequency {frequency!r} outcomes contain missing stay IDs or labels.")
+    if outcome[group].n_unique() != outcome.height:
+        raise ValueError(f"Frequency {frequency!r} outcomes contain duplicate stay IDs.")
+
+
+def _apply_mixed_split(
+    data: dict[str, pl.DataFrame],
+    canonical_split: dict[str, dict[str, pl.DataFrame]],
+    group: str,
+    vars: dict,
+) -> dict[str, dict[str, pl.DataFrame]]:
+    result = {}
+    for split in (DataSplit.train, DataSplit.val, DataSplit.test):
+        ids = canonical_split[split][DataSegment.outcome].select(group).unique()
+        result[split] = {
+            segment: ids.join(
+                frame.with_columns(pl.col(group).cast(ids[group].dtype)),
+                on=group,
+                how="left",
+            ).sort([group, *_time_sort_key(frame, vars)], maintain_order=True)
+            for segment, frame in data.items()
+        }
+    return result
+
+
+def _decorate_mixed_frame(
+    frame: pl.DataFrame,
+    frequency: str,
+    group: str,
+) -> pl.DataFrame:
+    # ponytail: numeric stay IDs keep the existing preprocessor's group dtype;
+    # string-ID support would need a separate collision-safe composite key.
+    if not frame.schema[group].is_integer():
+        raise TypeError("Mixed-frequency preprocessing requires an integer stay ID column.")
+    code = {"1h": 0, "5min": 1, "15min": 2}[frequency]
+    return frame.with_columns((pl.col(group).cast(pl.Int64) * 3 + code).alias(group))
 
 
 def _read_split_reference(

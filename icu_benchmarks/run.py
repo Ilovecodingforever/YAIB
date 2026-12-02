@@ -71,6 +71,14 @@ def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
         )
 
 
+def _bind_mixed_frequency_dirs(args) -> None:
+    if args.mixed_frequency_dirs is not None:
+        gin.bind_parameter(
+            "execute_repeated_cv.frequency_data_dirs",
+            {frequency: str(path.expanduser().resolve()) for frequency, path in args.mixed_frequency_dirs.items()},
+        )
+
+
 def main(my_args=tuple(sys.argv[1:])):
     args = parse_args(my_args)
     # Set arguments for wandb sweep
@@ -167,6 +175,7 @@ def main(my_args=tuple(sys.argv[1:])):
         logging.info(f"Will load weights from {source_dir} and bind train gin-config. Note: this might override your config.")
         gin.parse_config_file(source_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
+        _bind_mixed_frequency_dirs(args)
         if paired_fold_eval:
             source_run, source_checkpoints = validate_source_run(source_dir)
             file_names = resolve_gin_value(gin.query_parameter("preprocess.file_names"))
@@ -199,6 +208,7 @@ def main(my_args=tuple(sys.argv[1:])):
         logging.info("Binding train gin-config. Note: this might override your config.")
         gin.parse_config_file(args.source_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
+        _bind_mixed_frequency_dirs(args)
         log_dir /= f"samples_{args.samples}"
         name_datasets(args.name, args.name, args.name)
         run_dir = create_run_dir(log_dir)
@@ -216,6 +226,7 @@ def main(my_args=tuple(sys.argv[1:])):
         )
         gin.parse_config_files_and_bindings(gin_config_files, args.hyperparams, finalize_config=False)
         _apply_target_split_reference(args, source_config_loaded=False)
+        _bind_mixed_frequency_dirs(args)
         log_full_line(f"Data directory: {data_dir.resolve()}", level=logging.INFO)
         run_dir = create_run_dir(log_dir)
         choose_and_bind_hyperparameters_optuna(
