@@ -50,6 +50,14 @@ def _configured_split_reference() -> object:
         return None
 
 
+def _configured_mixed_frequency_dirs() -> object:
+    try:
+        configured = resolve_gin_value(gin.query_parameter("execute_repeated_cv.frequency_data_dirs"))
+    except (KeyError, ValueError):
+        return None
+    return configured if isinstance(configured, dict) and set(configured) == {"1h", "5min", "15min"} else None
+
+
 def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
     """Apply the target reference after all source/model Gin config has been parsed."""
     if args.split_reference_outcomes_path is not None:
@@ -59,6 +67,8 @@ def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
         )
 
     effective_reference = _configured_split_reference()
+    if getattr(args, "mixed_frequency_dirs", None) is not None and effective_reference is not None:
+        raise ValueError("mixed-frequency mode cannot silently ignore reference-based splitting")
     if args.paired_fold_eval and effective_reference is not None:
         raise ValueError(
             "--paired-fold-eval cannot be combined with reference-based splitting; "
@@ -71,7 +81,13 @@ def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
         )
 
 
-def _bind_mixed_frequency_dirs(args) -> None:
+def _bind_mixed_frequency_dirs(args, source_config_loaded: bool = False) -> None:
+    configured_dirs = _configured_mixed_frequency_dirs()
+    if source_config_loaded and configured_dirs is not None and args.mixed_frequency_dirs is None:
+        raise ValueError(
+            "The source train_config.gin contains mixed-frequency directories; "
+            "provide --mixed-frequency-dirs for the target dataset"
+        )
     if args.mixed_frequency_dirs is not None:
         gin.bind_parameter(
             "execute_repeated_cv.frequency_data_dirs",
@@ -175,7 +191,7 @@ def main(my_args=tuple(sys.argv[1:])):
         logging.info(f"Will load weights from {source_dir} and bind train gin-config. Note: this might override your config.")
         gin.parse_config_file(source_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
-        _bind_mixed_frequency_dirs(args)
+        _bind_mixed_frequency_dirs(args, source_config_loaded=True)
         if paired_fold_eval:
             source_run, source_checkpoints = validate_source_run(source_dir)
             file_names = resolve_gin_value(gin.query_parameter("preprocess.file_names"))
@@ -208,7 +224,7 @@ def main(my_args=tuple(sys.argv[1:])):
         logging.info("Binding train gin-config. Note: this might override your config.")
         gin.parse_config_file(args.source_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
-        _bind_mixed_frequency_dirs(args)
+        _bind_mixed_frequency_dirs(args, source_config_loaded=True)
         log_dir /= f"samples_{args.samples}"
         name_datasets(args.name, args.name, args.name)
         run_dir = create_run_dir(log_dir)

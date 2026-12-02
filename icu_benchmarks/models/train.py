@@ -205,7 +205,12 @@ def train_common(
         pin_memory=not cpu,
     )
 
-    sample_data = next(iter(train_loader))[0]
+    if mixed_frequency:
+        # Do not iterate the sampler here: its first iteration is the epoch-0
+        # training selection and must remain untouched.
+        sample_data = train_dataset[(0, 0)][0].unsqueeze(0)
+    else:
+        sample_data = next(iter(train_loader))[0]
     data_shape = tuple(value.shape for value in sample_data) if isinstance(sample_data, (list, tuple)) else sample_data.shape
 
     if load_weights:

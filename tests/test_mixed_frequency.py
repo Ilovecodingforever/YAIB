@@ -1,6 +1,7 @@
 """Synthetic coverage for the mixed-frequency prediction path."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -12,6 +13,8 @@ from pytorch_lightning import Trainer
 from torch.utils.data import DataLoader
 
 from icu_benchmarks.constants import RunMode
+from icu_benchmarks import cross_validation as cross_validation_module
+from icu_benchmarks import run as run_module
 from icu_benchmarks.data.constants import DataSegment as Segment, DataSplit as Split
 from icu_benchmarks.data.loader import PredictionPolarsDataset
 from icu_benchmarks.data.mixed_frequency import (
@@ -28,6 +31,13 @@ from icu_benchmarks.run_utils import parse_args
 
 FILES = {Segment.dynamic: "dyn.parquet", Segment.outcome: "outc.parquet", Segment.static: "sta.parquet"}
 VARS = {"GROUP": "stay_id", "SEQUENCE": "time", "LABEL": "label", "DYNAMIC": ["x"], "STATIC": ["age"]}
+
+
+@pytest.fixture(autouse=True)
+def clean_gin():
+    gin.clear_config()
+    yield
+    gin.clear_config()
 
 
 def write_view(path: Path, ids=range(12), *, test_value=None) -> None:
@@ -71,19 +81,74 @@ def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None):
 
 
 def test_cli_parses_mixed_frequency_directories(tmp_path):
+    dirs = frequency_dirs(tmp_path)
     args = parse_args(
         [
             "-d",
-            str(tmp_path / "hirid"),
+            str(dirs["1h"]),
             "-t",
             "BinaryClassification",
             "--mixed-frequency-dirs",
-            f"1h={tmp_path / 'hirid'}",
-            f"5min={tmp_path / 'hirid_5min'}",
-            f"15min={tmp_path / 'hirid_15min'}",
+            f"1h={dirs['1h']}",
+            f"5min={dirs['5min']}",
+            f"15min={dirs['15min']}",
         ]
     )
     assert set(args.mixed_frequency_dirs) == {"1h", "5min", "15min"}
+
+
+def test_cli_rejects_invalid_mixed_paths_and_unsupported_options(tmp_path):
+    dirs = frequency_dirs(tmp_path)
+    valid = [
+        "-d",
+        str(dirs["1h"]),
+        "-t",
+        "BinaryClassification",
+        "--mixed-frequency-dirs",
+        f"1h={dirs['1h']}",
+        f"5min={dirs['5min']}",
+        f"15min={dirs['15min']}",
+    ]
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                *valid[:6],
+                f"5min={dirs['1h']}",
+                *valid[7:],
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parse_args([*valid, "--complete-train"])
+    with pytest.raises(SystemExit):
+        parse_args([*valid, "--load_cache"])
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "-d",
+                str(dirs["1h"]),
+                "-t",
+                "BinaryClassification",
+                "--split-reference-outcomes-path",
+                str(tmp_path / "reference.parquet"),
+                "--mixed-frequency-dirs",
+                f"1h={dirs['1h']}",
+                f"5min={dirs['5min']}",
+                f"15min={dirs['15min']}",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "-d",
+                str(dirs["1h"]),
+                "-t",
+                "BinaryClassification",
+                "--mixed-frequency-dirs",
+                f"1h={dirs['1h']}",
+                f"5min={tmp_path / 'missing'}",
+                f"15min={dirs['15min']}",
+            ]
+        )
 
 
 def view_dataset(view, split=Split.train):
@@ -197,6 +262,23 @@ def test_sampler_is_epoch_seeded_reproducible_and_worker_safe():
     loader = DataLoader(first, batch_size=2, sampler=MixedFrequencyPairSampler(first, seed=11), num_workers=2)
     assert sum(batch[0].shape[0] for batch in loader) == 4
 
+    class PairDataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, index):
+            return torch.tensor(index)
+
+    def collect_epochs(seed):
+        sampler = MixedFrequencyPairSampler(mixed_dataset(), seed=seed)
+        loader = DataLoader(PairDataset(), batch_size=2, sampler=sampler, num_workers=2, drop_last=False)
+        first_epoch = torch.cat([batch for batch in loader]).tolist()
+        second_epoch = torch.cat([batch for batch in loader]).tolist()
+        return first_epoch, second_epoch, sampler.epoch_seeds
+
+    assert collect_epochs(23) == collect_epochs(23)
+    assert collect_epochs(23)[2] == [23, 1_000_026]
+
 
 def test_lightning_regenerates_sampler_each_epoch():
     torch.manual_seed(4)
@@ -269,7 +351,7 @@ def test_lightning_val_loss_is_equal_patient_frequency_weighted(tmp_path):
     dataset = mixed_dataset()
     loader = DataLoader(
         dataset,
-        batch_size=1,
+        batch_size=3,
         sampler=MixedFrequencyValidationSampler(dataset),
         drop_last=False,
     )
@@ -303,7 +385,7 @@ def test_lightning_val_loss_is_equal_patient_frequency_weighted(tmp_path):
     assert observed == pytest.approx(expected, rel=1e-6, abs=1e-6)
 
 
-def test_mixed_train_common_cpu_smoke(tmp_path):
+def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
     gin.clear_config()
     gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
     gin.bind_parameter("CommonPolarsDataset.vars", VARS)
@@ -313,6 +395,14 @@ def test_mixed_train_common_cpu_smoke(tmp_path):
     data = preprocess(tmp_path)
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
+    observed_sampler_epochs = []
+    original_iter = MixedFrequencyPairSampler.__iter__
+
+    def record_sampler_epoch(sampler):
+        observed_sampler_epochs.append(sampler.epoch)
+        return original_iter(sampler)
+
+    monkeypatch.setattr(MixedFrequencyPairSampler, "__iter__", record_sampler_epoch)
     result = train_common(
         data,
         log_dir=log_dir,
@@ -330,3 +420,58 @@ def test_mixed_train_common_cpu_smoke(tmp_path):
     )
     assert np.isfinite(result)
     assert (log_dir / "test_metrics.json").exists()
+    assert observed_sampler_epochs[0] == 0
+
+
+def test_source_mixed_config_requires_target_frequency_directories(tmp_path):
+    gin.bind_parameter(
+        "execute_repeated_cv.frequency_data_dirs",
+        {"1h": str(tmp_path / "old_1h"), "5min": str(tmp_path / "old_5min"), "15min": str(tmp_path / "old_15min")},
+    )
+    args = SimpleNamespace(mixed_frequency_dirs=None)
+    with pytest.raises(ValueError, match="mixed-frequency directories"):
+        run_module._bind_mixed_frequency_dirs(args, source_config_loaded=True)
+
+
+def test_source_mixed_config_accepts_explicit_target_directories(tmp_path):
+    gin.bind_parameter(
+        "execute_repeated_cv.frequency_data_dirs",
+        {"1h": str(tmp_path / "old_1h"), "5min": str(tmp_path / "old_5min"), "15min": str(tmp_path / "old_15min")},
+    )
+    target = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
+    run_module._bind_mixed_frequency_dirs(
+        SimpleNamespace(mixed_frequency_dirs=target), source_config_loaded=True
+    )
+    assert run_module._configured_mixed_frequency_dirs() == {frequency: str(path) for frequency, path in target.items()}
+
+
+def test_single_frequency_cv_dispatch_remains_unchanged(tmp_path, monkeypatch):
+    calls = {}
+
+    def fake_preprocess(data_dir, **kwargs):
+        calls["preprocess"] = (data_dir, kwargs)
+        return {"legacy": True}, "target-transform"
+
+    def fake_train(data, **kwargs):
+        calls["train"] = (data, kwargs)
+        return 2.5
+
+    monkeypatch.setattr(cross_validation_module, "preprocess_data", fake_preprocess)
+    monkeypatch.setattr(cross_validation_module, "train_common", fake_train)
+    monkeypatch.setattr(cross_validation_module, "seed_everything", lambda *args, **kwargs: None)
+
+    result = cross_validation_module.execute_repeated_cv(
+        tmp_path / "single_frequency",
+        tmp_path / "logs",
+        seed=17,
+        cv_repetitions=1,
+        cv_folds=1,
+        cv_repetitions_to_train=1,
+        cv_folds_to_train=1,
+        mode=RunMode.classification,
+        cpu=True,
+    )
+    assert result == 2.5
+    assert calls["preprocess"][1]["split_manifest_path"].name == "split_manifest.parquet"
+    assert calls["train"][0] == {"legacy": True}
+    assert calls["train"][1]["target_transform"] == "target-transform"

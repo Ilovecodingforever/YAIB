@@ -97,6 +97,8 @@ def execute_repeated_cv(
     source_transform = TargetTransform.load(source_dir) if load_weights and mode == RunMode.regression else None
     if frequency_data_dirs is not None and (complete_train or generate_cache or load_cache):
         raise ValueError("Mixed-frequency mode does not support complete training or preprocessing caches yet.")
+    if frequency_data_dirs is not None and _query_gin("preprocess.split_reference_outcomes_path") is not None:
+        raise ValueError("Mixed-frequency mode does not support reference-based splitting.")
     agg_loss = 0
     seed_everything(seed, reproducible)
     if complete_train:

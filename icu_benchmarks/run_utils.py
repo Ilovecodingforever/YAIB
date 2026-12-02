@@ -190,6 +190,12 @@ def parse_args(args: Sequence[str]) -> Namespace:
         parsed.mixed_frequency_dirs = _parse_mixed_frequency_dirs(parsed.mixed_frequency_dirs, parser)
         if parsed.generate_cache or parsed.load_cache:
             parser.error("mixed-frequency mode does not support preprocessing caches yet")
+        if parsed.complete_train:
+            parser.error("mixed-frequency mode does not support --complete-train")
+        if parsed.paired_fold_eval:
+            parser.error("mixed-frequency mode does not support --paired-fold-eval")
+        if parsed.split_reference_outcomes_path is not None:
+            parser.error("mixed-frequency mode does not support reference-based splitting")
     paired_options_used = any(
         value is not None
         for value in (parsed.paired_source_seed, parsed.paired_source_data_dir, parsed.paired_run_dir)
@@ -215,6 +221,7 @@ def parse_args(args: Sequence[str]) -> Namespace:
 def _parse_mixed_frequency_dirs(values: Sequence[str], parser: ArgumentParser) -> dict[str, Path]:
     expected = {"1h", "5min", "15min"}
     result = {}
+    resolved_paths = {}
     for value in values:
         if "=" not in value:
             parser.error(f"invalid mixed-frequency directory {value!r}; expected FREQUENCY=PATH")
@@ -223,7 +230,15 @@ def _parse_mixed_frequency_dirs(values: Sequence[str], parser: ArgumentParser) -
             parser.error(f"unknown mixed frequency {frequency!r}; expected 1h, 5min, or 15min")
         if frequency in result:
             parser.error(f"duplicate mixed frequency {frequency!r}")
-        result[frequency] = Path(path)
+        resolved_path = Path(path).expanduser().resolve()
+        if not resolved_path.is_dir():
+            parser.error(f"mixed-frequency directory does not exist or is not a directory: {resolved_path}")
+        if resolved_path in resolved_paths:
+            parser.error(
+                f"mixed-frequency paths must be distinct: {frequency!r} and {resolved_paths[resolved_path]!r}"
+            )
+        resolved_paths[resolved_path] = frequency
+        result[frequency] = resolved_path
     if set(result) != expected:
         parser.error("--mixed-frequency-dirs requires exactly 1h, 5min, and 15min")
     return result
