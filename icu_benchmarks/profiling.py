@@ -133,6 +133,7 @@ class RuntimeProfiler:
     def begin_phase(self, name: str, epoch: Optional[int] = None) -> None:
         if self._active_phase is not None:
             raise RuntimeError(f"Cannot begin profiling phase {name!r} while another phase is active.")
+        self._reset_gpu_peaks()
         self._active_phase = {
             "phase": name,
             "epoch": epoch,
@@ -141,14 +142,13 @@ class RuntimeProfiler:
             "segments": [],
             "gpu": self._empty_gpu_snapshot(),
         }
-        self._reset_gpu_peaks()
 
     def _capture_active_segment(self) -> Optional[dict]:
         if self._active_phase is None:
             return None
-        now = time.perf_counter()
         started = self._active_phase["started"]
         gpu = self._gpu_snapshot()
+        now = time.perf_counter()
         elapsed = now - started
         self._active_phase["elapsed"] += elapsed
         phase_gpu = self._active_phase["gpu"]
@@ -198,9 +198,9 @@ class RuntimeProfiler:
         phase = self._paused_phases.pop(name, None)
         if phase is None:
             return False
+        self._reset_gpu_peaks()
         phase["started"] = time.perf_counter()
         self._active_phase = phase
-        self._reset_gpu_peaks()
         return True
 
     def end_phase(self, name: str) -> None:

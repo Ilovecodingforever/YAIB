@@ -52,9 +52,11 @@ def test_callback_pauses_training_for_mid_epoch_validation(monkeypatch):
 
 
 class _FakeCuda:
-    def __init__(self):
-        self.allocated = [10, 20]
-        self.reserved = [30, 40]
+    def __init__(self, clock=None, synchronization_seconds=0.0):
+        self.allocated = [0, 0]
+        self.reserved = [0, 0]
+        self.clock = clock
+        self.synchronization_seconds = synchronization_seconds
         self.reset_count = 0
         self.synchronize_count = 0
         self.current_device = 0
@@ -76,9 +78,17 @@ class _FakeCuda:
 
     def synchronize(self):
         self.synchronize_count += 1
+        if self.clock is not None:
+            self.clock.advance(self.synchronization_seconds)
 
     def reset_peak_memory_stats(self):
         self.reset_count += 1
+        self.allocated[self.current_device] = 0
+        self.reserved[self.current_device] = 0
+
+    def set_peaks(self, allocated, reserved):
+        self.allocated = list(allocated)
+        self.reserved = list(reserved)
 
     def max_memory_allocated(self):
         return self.allocated[self.current_device]
@@ -95,13 +105,14 @@ def test_gpu_peaks_are_captured_before_phase_resets(monkeypatch):
 
     profiler.start()
     profiler.begin_phase("train", 0)
-    cuda.allocated = [10, 20]
-    cuda.reserved = [30, 40]
-    profiler.end_phase("train")
+    cuda.set_peaks([10, 20], [30, 40])
+    profiler.pause_phase("train")
     profiler.begin_phase("validation", 0)
-    cuda.allocated = [50, 60]
-    cuda.reserved = [70, 80]
+    cuda.set_peaks([50, 60], [70, 80])
     profiler.end_phase("validation")
+    profiler.resume_phase("train")
+    cuda.set_peaks([15, 18], [25, 35])
+    profiler.end_phase("train")
 
     phases = {phase["phase"]: phase for phase in profiler.phases}
     assert phases["train"]["gpu"]["peak_allocated"] == 20
@@ -109,8 +120,46 @@ def test_gpu_peaks_are_captured_before_phase_resets(monkeypatch):
     assert phases["validation"]["gpu"]["peak_allocated"] == 60
     assert phases["validation"]["gpu"]["peak_reserved"] == 80
     assert profiler.result()["gpu"]["peak_allocated"] == 60
-    assert cuda.reset_count == 4
+    assert profiler.result()["gpu"]["peak_reserved"] == 80
+    assert cuda.reset_count == 6
     assert cuda.synchronize_count >= cuda.reset_count
+
+
+def test_gpu_synchronization_is_included_only_at_segment_end(monkeypatch):
+    monkeypatch.setattr(profiling, "psutil", None)
+    clock = _Clock()
+    monkeypatch.setattr(profiling.time, "perf_counter", clock.now)
+    cuda = _FakeCuda(clock=clock, synchronization_seconds=1.0)
+    monkeypatch.setattr(profiling.torch, "cuda", cuda)
+    profiler = profiling.RuntimeProfiler(cuda_enabled=True)
+    callback = profiler.callback()
+    trainer = SimpleNamespace(current_epoch=0, sanity_checking=False)
+
+    profiler.start()
+    callback.on_train_epoch_start(trainer, None)
+    clock.advance(5.0)
+    cuda.set_peaks([10, 20], [30, 40])
+    callback.on_validation_epoch_start(trainer, None)
+    clock.advance(3.0)
+    cuda.set_peaks([50, 60], [70, 80])
+    callback.on_validation_epoch_end(trainer, None)
+    clock.advance(4.0)
+    cuda.set_peaks([15, 18], [25, 35])
+    callback.on_train_epoch_end(trainer, None)
+
+    phases = {phase["phase"]: phase for phase in profiler.phases}
+    assert phases["train"]["wall_time_seconds"] == pytest.approx(13.0)
+    assert phases["validation"]["wall_time_seconds"] == pytest.approx(5.0)
+    assert phases["train"]["segments"] == [
+        {"start_time_seconds": 2.0, "end_time_seconds": 9.0, "wall_time_seconds": 7.0},
+        {"start_time_seconds": 18.0, "end_time_seconds": 24.0, "wall_time_seconds": 6.0},
+    ]
+    assert phases["validation"]["segments"] == [
+        {"start_time_seconds": 11.0, "end_time_seconds": 16.0, "wall_time_seconds": 5.0}
+    ]
+    segments = [segment for phase in profiler.phases for segment in phase["segments"]]
+    ordered = sorted(segments, key=lambda segment: segment["start_time_seconds"])
+    assert all(left["end_time_seconds"] <= right["start_time_seconds"] for left, right in zip(ordered, ordered[1:]))
 
 
 def test_cpu_profiling_does_not_call_cuda_memory_apis(monkeypatch):
