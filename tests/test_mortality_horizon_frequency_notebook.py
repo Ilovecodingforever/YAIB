@@ -23,7 +23,7 @@ def notebook_namespace(tmp_path, monkeypatch):
     return namespace, tmp_path
 
 
-def make_run(root, key, run_name="run", tuning="untuned", folds=25, aggregate="valid"):
+def make_run(root, key, run_name="run", tuning="untuned", folds=25, aggregate="valid", n_calls=30, trial_count=None):
     hospital, horizon, frequency, model = key
     run = root / f"{hospital}_w24_{horizon}_{frequency}" / "Mortality24" / model / run_name
     scores = {"AUC": [], "PR": []}
@@ -39,7 +39,8 @@ def make_run(root, key, run_name="run", tuning="untuned", folds=25, aggregate="v
             path.mkdir(parents=True, exist_ok=True)
             (path / "test_metrics.json").write_text(json.dumps(values))
     run.mkdir(parents=True, exist_ok=True)
-    (run / "train_config.gin").write_text("tune_hyperparameters.n_calls = 30\n")
+    config = f"tune_hyperparameters.n_calls = {n_calls}\n" if n_calls is not None else ""
+    (run / "train_config.gin").write_text(config)
     if scores and aggregate == "valid":
         means = {metric: sum(values) / len(values) for metric, values in scores.items()}
         ses = {
@@ -50,7 +51,7 @@ def make_run(root, key, run_name="run", tuning="untuned", folds=25, aggregate="v
     elif aggregate == "malformed":
         (run / "accumulated_test_metrics.json").write_text("{")
     if tuning in {"tuned", "untuned", "partial"}:
-        trial_count = {"tuned": 30, "untuned": 1, "partial": 2}[tuning]
+        trial_count = trial_count or {"tuned": 30, "untuned": 1, "partial": 2}[tuning]
         connection = sqlite3.connect(run / "hyperparameter_tuning_logs.db")
         connection.execute("CREATE TABLE trials (trial_id INTEGER PRIMARY KEY, state TEXT)")
         connection.execute("CREATE TABLE trial_params (trial_id INTEGER, param_name TEXT)")
@@ -100,6 +101,52 @@ def test_tuning_status_requires_provenance_and_complete_trials(notebook_namespac
     assert namespace["tuning_status"](make_run(root, key, tuning="untuned")) == "Untuned"
     assert namespace["tuning_status"](make_run(root, key, run_name="tuned", tuning="tuned")) == "Tuned"
     assert namespace["tuning_status"](make_run(root, key, run_name="partial", tuning="partial")) == "Unknown"
+
+
+def test_tuning_status_uses_repository_budget_when_run_config_omits_it(notebook_namespace):
+    namespace, root = notebook_namespace
+    key = ("hirid", "h12", "1h", "LSTM")
+    run = make_run(root, key, tuning="tuned", n_calls=None)
+    info = namespace["tuning_info"](run)
+    assert info["status"] == "Tuned"
+    assert any("repository tuning configuration" in warning for warning in info["warnings"])
+    different = make_run(root, key, run_name="different_budget", tuning="tuned", n_calls=12, trial_count=12)
+    assert namespace["tuning_status"](different) == "Tuned"
+
+
+def test_tuning_status_is_conservative_for_incomplete_or_bad_studies(notebook_namespace):
+    namespace, root = notebook_namespace
+    key = ("hirid", "h12", "15min", "LSTM")
+    for state in ("FAIL", "PRUNED", "RUNNING", "WAITING"):
+        run = make_run(root, key, run_name=state.lower(), tuning="tuned")
+        connection = sqlite3.connect(run / "hyperparameter_tuning_logs.db")
+        connection.execute("INSERT INTO trials VALUES (100, ?)", (state,))
+        connection.commit()
+        connection.close()
+        assert namespace["tuning_status"](run) == "Unknown"
+    empty = make_run(root, key, run_name="empty", tuning=None)
+    connection = sqlite3.connect(empty / "hyperparameter_tuning_logs.db")
+    connection.execute("CREATE TABLE trials (trial_id INTEGER PRIMARY KEY, state TEXT)")
+    connection.execute("CREATE TABLE trial_params (trial_id INTEGER, param_name TEXT)")
+    connection.execute("CREATE TABLE trial_values (trial_id INTEGER, value REAL)")
+    connection.commit()
+    connection.close()
+    assert namespace["tuning_status"](empty) == "Unknown"
+    malformed = make_run(root, key, run_name="malformed_db", tuning=None)
+    (malformed / "hyperparameter_tuning_logs.db").write_text("not a sqlite database")
+    assert namespace["tuning_status"](malformed) == "Unknown"
+
+
+def test_tuning_status_handles_resumed_and_checkpoint_configurations(notebook_namespace):
+    namespace, root = notebook_namespace
+    key = ("hirid", "h48", "5min", "GRUD")
+    resumed = make_run(root, key, tuning="tuned", n_calls=None)
+    assert namespace["tuning_status"](resumed) == "Tuned"
+    checkpoint = make_run(root, key, run_name="checkpoint", tuning="tuned")
+    (checkpoint / "train_config.gin").write_text(
+        "tune_hyperparameters.n_calls = 30\ntune_hyperparameters.checkpoint = \\\"previous/hyperparameter_tuning_logs.db\\\"\n"
+    )
+    assert namespace["tuning_status"](checkpoint) == "Tuned"
 
 
 def test_selection_filters_untuned_and_requires_overrides(notebook_namespace):
