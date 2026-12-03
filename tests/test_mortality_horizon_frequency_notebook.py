@@ -4,7 +4,9 @@ import sqlite3
 from pathlib import Path
 
 import nbformat
+import pandas as pd
 import pytest
+from nbclient import NotebookClient
 
 
 NOTEBOOK = Path(__file__).parents[1] / "notebooks" / "visualize_mortality_horizon_frequency.ipynb"
@@ -15,8 +17,9 @@ def notebook_namespace(tmp_path, monkeypatch):
     monkeypatch.setenv("YAIB_MORTALITY_LOGS_ROOT", str(tmp_path))
     notebook = nbformat.read(NOTEBOOK, as_version=4)
     namespace = {}
-    exec("".join(notebook.cells[2].source), namespace)
-    exec("".join(notebook.cells[4].source), namespace)
+    cells = {cell.get("id"): cell for cell in notebook.cells}
+    exec("".join(cells["configuration"].source), namespace)
+    exec("".join(cells["validation"].source), namespace)
     return namespace, tmp_path
 
 
@@ -60,6 +63,35 @@ def make_run(root, key, run_name="run", tuning="untuned", folds=25, aggregate="v
         connection.commit()
         connection.close()
     return run
+
+
+def write_manifests(run, partitions=None, missing=(), seed=7, sha="abc", overrides=None, shuffle=False):
+    partitions = partitions or {"train": (1, 2), "val": (3,), "test": (4,)}
+    overrides = overrides or {}
+    for repetition in range(5):
+        for fold in range(5):
+            if (repetition, fold) in missing:
+                continue
+            options = overrides.get((repetition, fold), {})
+            rows = []
+            for split, stay_ids in options.get("partitions", partitions).items():
+                rows.extend(
+                    {
+                        "seed": options.get("seed", seed),
+                        "repetition": options.get("repetition", repetition),
+                        "fold": options.get("fold", fold),
+                        "split": split,
+                        "stay_id": stay_id,
+                        "reference_path": "/reference.parquet",
+                        "reference_sha256": options.get("sha", sha),
+                    }
+                    for stay_id in stay_ids
+                )
+            if shuffle:
+                rows.reverse()
+            path = run / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(rows).to_parquet(path)
 
 
 def test_tuning_status_requires_provenance_and_complete_trials(notebook_namespace):
@@ -113,22 +145,114 @@ def test_manifest_validation_handles_missing_and_mismatched_files(notebook_names
     namespace, root = notebook_namespace
     key = ("hirid", "h12", "1h", "LSTM")
     run = make_run(root, key, tuning="untuned")
-    rows = []
-    for split, ids in (("train", (1, 2)), ("val", (3,)), ("test", (4,))):
-        rows.extend({"seed": 7, "repetition": 0, "fold": 0, "split": split, "stay_id": stay_id,
-                     "reference_path": "/reference.parquet", "reference_sha256": "abc"} for stay_id in ids)
-    import pandas as pd
-
-    frame = pd.DataFrame(rows)
-    for repetition in range(5):
-        for fold in range(5):
-            current = frame.assign(repetition=repetition, fold=fold)
-            path = run / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
-            current.to_parquet(path)
+    write_manifests(run)
     assert namespace["manifest_info"](run)["status"] == "Available"
     (run / "repetition_0" / "fold_0" / "split_manifest.parquet").unlink()
     assert any("missing split manifest" in warning for warning in namespace["manifest_info"](run)["warnings"])
-    frame.assign(repetition=0, fold=1, reference_sha256="different").to_parquet(
-        run / "repetition_0" / "fold_1" / "split_manifest.parquet"
-    )
+    write_manifests(run, overrides={(0, 1): {"sha": "different"}})
     assert namespace["manifest_info"](run)["status"] == "Invalid"
+
+
+@pytest.mark.parametrize(
+    "partitions, expected_warning",
+    [
+        ({"train": (1, 2, 3), "val": (4, 5), "test": (3, 6)}, "reuses a stay ID"),
+        ({"train": (1, 1), "val": (2,), "test": (3,)}, "duplicate"),
+        ({"train": (1, 2), "test": (3,)}, "exactly train/val/test"),
+        ({"train": (1, 2), "val": (None,), "test": (3,)}, "missing stay IDs"),
+    ],
+)
+def test_manifest_partition_integrity(notebook_namespace, partitions, expected_warning):
+    pytest.importorskip("pyarrow")
+    namespace, root = notebook_namespace
+    run = make_run(root, ("hirid", "h12", "1h", "LSTM"), tuning="untuned")
+    write_manifests(run, partitions=partitions)
+    info = namespace["manifest_info"](run)
+    assert info["status"] == "Invalid"
+    assert any(expected_warning in warning for warning in info["warnings"])
+
+
+def test_manifest_unavailable_and_metadata_consistency(notebook_namespace):
+    pytest.importorskip("pyarrow")
+    namespace, root = notebook_namespace
+    key = ("hirid", "h12", "1h", "LSTM")
+    run = make_run(root, key, tuning="untuned")
+    assert namespace["manifest_info"](run)["status"] == "Unavailable"
+    for override, warning in [({"seed": 8}, "seeds disagree"), ({"sha": "different"}, "SHA256 disagree"),
+                              ({"repetition": 9}, "identifiers are inconsistent")]:
+        write_manifests(run, overrides={(0, 0): override})
+        info = namespace["manifest_info"](run)
+        assert info["status"] == "Invalid"
+        assert any(warning in text for text in info["warnings"])
+
+
+@pytest.mark.parametrize("partition", ["train", "val", "test"])
+def test_cross_horizon_manifest_alignment_is_partition_aware(notebook_namespace, partition):
+    pytest.importorskip("pyarrow")
+    namespace, root = notebook_namespace
+    base = {"train": (1, 2), "val": (3,), "test": (4,)}
+    h12_key = ("hirid", "h12", "1h", "LSTM")
+    h48_key = ("hirid", "h48", "1h", "LSTM")
+    h12 = make_run(root, h12_key, tuning="untuned")
+    h48 = make_run(root, h48_key, tuning="untuned")
+    write_manifests(h12, partitions=base, shuffle=True)
+    write_manifests(h48, partitions=base)
+    selected = {h12_key: namespace["choose_run"](h12_key), h48_key: namespace["choose_run"](h48_key)}
+    selected.update({key: {"selected": False} for key in namespace["keys"] if key not in selected})
+    namespace["validate_horizon_alignment"](selected)
+    assert not any("disagrees" in warning for warning in selected[h12_key]["warnings"])
+    changed = dict(base)
+    changed[partition] = tuple(changed[partition]) + (9,)
+    write_manifests(h48, partitions=changed)
+    h12_item = namespace["choose_run"](h12_key)
+    h48_item = namespace["choose_run"](h48_key)
+    selected[h12_key], selected[h48_key] = h12_item, h48_item
+    namespace["validate_horizon_alignment"](selected)
+    assert selected[h12_key]["status"] == "Invalid"
+    assert any(f"{partition} split disagrees at repetition_0/fold_0" in warning for warning in selected[h12_key]["warnings"])
+
+
+def test_cross_horizon_provenance_unavailable_or_partial_is_reported(notebook_namespace):
+    pytest.importorskip("pyarrow")
+    namespace, root = notebook_namespace
+    h12_key = ("hirid", "h12", "15min", "LSTM")
+    h48_key = ("hirid", "h48", "15min", "LSTM")
+    h12 = make_run(root, h12_key, tuning="untuned")
+    h48 = make_run(root, h48_key, tuning="untuned")
+    selected = {h12_key: namespace["choose_run"](h12_key), h48_key: namespace["choose_run"](h48_key)}
+    selected.update({key: {"selected": False} for key in namespace["keys"] if key not in selected})
+    namespace["validate_horizon_alignment"](selected)
+    assert all("cross-horizon split comparison unavailable" in warning for item in (selected[h12_key], selected[h48_key]) for warning in item["warnings"] if "cross-horizon" in warning)
+    write_manifests(h12)
+    write_manifests(h48, missing={(0, 0)})
+    assert namespace["inspect_run"](h48)["status"] == "Invalid"
+    assert any("missing split manifest" in warning for warning in namespace["inspect_run"](h48)["warnings"])
+
+
+def test_entire_notebook_executes_with_empty_and_mixed_synthetic_logs(tmp_path, monkeypatch):
+    notebook = nbformat.read(NOTEBOOK, as_version=4)
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    monkeypatch.setenv("YAIB_MORTALITY_LOGS_ROOT", str(empty_root))
+    NotebookClient(notebook, timeout=120, kernel_name="python3", resources={"metadata": {"path": str(NOTEBOOK.parents[1])}}).execute()
+
+    root = tmp_path / "mixed"
+    complete_key = ("hirid", "h12", "1h", "LSTM")
+    make_run(root, complete_key, tuning="tuned")
+    make_run(root, ("hirid", "h12", "15min", "LSTM"), tuning=None, aggregate="malformed")
+    ambiguous_key = ("hirid", "h12", "5min", "LSTM")
+    make_run(root, ambiguous_key, run_name="tuned_a", tuning="tuned")
+    make_run(root, ambiguous_key, run_name="tuned_b", tuning="tuned")
+    notebook = nbformat.read(NOTEBOOK, as_version=4)
+    monkeypatch.setenv("YAIB_MORTALITY_LOGS_ROOT", str(root))
+    NotebookClient(notebook, timeout=120, kernel_name="python3", resources={"metadata": {"path": str(NOTEBOOK.parents[1])}}).execute()
+    output_text = "\n".join(
+        str(output.get("text", "")) + str(output.get("data", {}))
+        for cell in notebook.cells
+        for output in cell.get("outputs", [])
+    )
+    assert "0.6220" in output_text
+    assert "Invalid" in output_text
+    assert "Ambiguous selection" in output_text
+    assert "—" in output_text
+    assert not any(output.get("data", {}).get("image/png") for cell in notebook.cells for output in cell.get("outputs", []))
