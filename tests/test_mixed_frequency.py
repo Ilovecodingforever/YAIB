@@ -19,6 +19,7 @@ from icu_benchmarks import run as run_module
 from icu_benchmarks.data.constants import DataSegment as Segment, DataSplit as Split
 from icu_benchmarks.data.loader import PredictionPolarsDataset
 from icu_benchmarks.data.mixed_frequency import (
+    MixedFrequencyData,
     MixedFrequencyDataset,
     MixedFrequencyPairSampler,
     MixedFrequencyValidationSampler,
@@ -546,3 +547,124 @@ def test_profile_writes_cpu_fold_output_without_changing_results_or_epochs(tmp_p
     if profile["gpu"]["available"]:
         assert profile["gpu"]["peak_allocated"] is not None
         assert profile["gpu"]["peak_reserved"] is not None
+
+
+def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path, monkeypatch):
+    """Check actual Lightning batches, including the incomplete final train batch."""
+
+    n_patients = 5
+    lengths = {"1h": 2, "5min": 4, "15min": 3}
+    frequency_codes = {"1h": 1, "5min": 5, "15min": 15}
+    split_views = {}
+    for split in (Split.train, Split.val, Split.test):
+        frequencies = ("1h", "5min") if split != Split.test else ("15min",)
+        split_views[split] = {}
+        for frequency in frequencies:
+            length = lengths[frequency]
+            code = frequency_codes[frequency]
+            features = [
+                {
+                    "stay_id": patient,
+                    "time": timestep,
+                    # Encodes patient and frequency in the actual model input.
+                    "x": float(patient * 1000 + code * 100 + timestep),
+                }
+                for patient in range(n_patients)
+                for timestep in range(length)
+            ]
+            outcomes = [{"stay_id": patient, "label": patient % 2} for patient in range(n_patients)]
+            split_views[split][frequency] = {
+                Segment.features: pl.DataFrame(features),
+                Segment.outcome: pl.DataFrame(outcomes),
+            }
+    data = MixedFrequencyData(split_views)
+
+    records = []
+    from icu_benchmarks.models.wrappers import DLPredictionWrapper
+
+    original_step_fn = DLPredictionWrapper.step_fn
+
+    def record_model_input(model, element, step_prefix=""):
+        if step_prefix in ("train", "val") and not (
+            step_prefix == "val" and model.trainer.sanity_checking
+        ):
+            values, labels, mask = element
+            for row in range(values.shape[0]):
+                label_positions = torch.where(mask[row])[0].tolist()
+                first_value = int(round(float(values[row, 0, 0].item())))
+                records.append(
+                    {
+                        "split": step_prefix,
+                        "epoch": int(model.current_epoch),
+                        "patient": first_value // 1000,
+                        "frequency": (first_value % 1000) // 100,
+                        "shape": tuple(values[row].shape),
+                        "label_positions": label_positions,
+                        "label_count": int(mask[row].sum().item()),
+                        "masked_labels": labels[row, mask[row]].tolist(),
+                    }
+                )
+        return original_step_fn(model, element, step_prefix)
+
+    monkeypatch.setattr(DLPredictionWrapper, "step_fn", record_model_input)
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("CommonPolarsDataset.vars", {**VARS, "STATIC": []})
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+
+    def run_once(log_dir):
+        torch.manual_seed(101)
+        records.clear()
+        log_dir.mkdir(parents=True)
+        result = train_common(
+            data,
+            log_dir=log_dir,
+            model=LSTMNet,
+            mode=RunMode.classification,
+            epochs=2,
+            patience=2,
+            batch_size=2,  # Five patients => an intentionally incomplete final batch.
+            cpu=True,
+            num_workers=0,
+            ram_cache=False,
+            persistent_workers=False,
+            precision=32,
+            mixed_seed=37,
+        )
+        return result, list(records)
+
+    first_result, first_records = run_once(tmp_path / "run_1")
+    second_result, second_records = run_once(tmp_path / "run_2")
+    assert np.isfinite(first_result) and second_result == pytest.approx(first_result)
+    assert second_records == first_records
+
+    for split, expected_per_epoch in (("train", n_patients), ("val", 2 * n_patients)):
+        for epoch in (0, 1):
+            observed = [
+                record for record in first_records if record["split"] == split and record["epoch"] == epoch
+            ]
+            assert len(observed) == expected_per_epoch
+            assert all(record["shape"] == (4, 1) for record in observed)
+            assert all(record["label_count"] == 1 for record in observed)
+            assert all(record["masked_labels"] in ([0], [1]) for record in observed)
+
+    for epoch in (0, 1):
+        train = [record for record in first_records if record["split"] == "train" and record["epoch"] == epoch]
+        train_pairs = [(record["patient"], record["frequency"]) for record in train]
+        assert sorted(record["patient"] for record in train) == list(range(n_patients))
+        assert len(set(train_pairs)) == n_patients
+        assert all(record["frequency"] in (1, 5) for record in train)
+        assert all(
+            record["label_positions"] == [1 if record["frequency"] == 1 else 3]
+            for record in train
+        )
+
+        validation = [
+            record for record in first_records if record["split"] == "val" and record["epoch"] == epoch
+        ]
+        validation_pairs = [(record["patient"], record["frequency"]) for record in validation]
+        assert validation_pairs == [
+            (patient, frequency) for patient in range(n_patients) for frequency in (1, 5)
+        ]
+        assert all(record["label_positions"] == [1 if record["frequency"] == 1 else 3] for record in validation)
