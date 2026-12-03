@@ -128,72 +128,91 @@ def execute_repeated_cv(
                 paired_source_dir = source_dir.parent.parent / f"repetition_{repetition}" / f"fold_{fold_index}"
                 checkpoint_file(paired_source_dir)
 
-            fold_profiler = RuntimeProfiler(profile_interval_seconds) if profile else None
-            if fold_profiler is not None:
-                fold_profiler.start()
-            start_time = datetime.now()
-            if frequency_data_dirs is None:
-                data, target_transform = preprocess_data(
-                    data_dir,
-                    seed=seed,
-                    debug=debug,
-                    load_cache=load_cache,
-                    generate_cache=generate_cache,
-                    cv_repetitions=cv_repetitions,
-                    repetition_index=repetition,
-                    train_size=train_size,
-                    cv_folds=cv_folds,
-                    fold_index=fold_index,
-                    pretrained_imputation_model=pretrained_imputation_model,
-                    runmode=mode,
-                    complete_train=complete_train,
-                    target_transform=source_transform,
-                    split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
-                )
-            else:
-                if mode != RunMode.classification:
-                    raise ValueError("Mixed-frequency mode currently supports classification only.")
-                data = preprocess_mixed_frequency_data(
-                    frequency_data_dirs,
-                    file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
-                    preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
-                    use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
-                    vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
-                    modality_mapping=_query_gin("preprocess.modality_mapping", {}),
-                    selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
-                    seed=seed,
-                    debug=debug,
-                    cv_repetitions=cv_repetitions,
-                    repetition_index=repetition,
-                    train_size=train_size,
-                    cv_folds=cv_folds,
-                    fold_index=fold_index,
-                    label=_query_gin("preprocess.label"),
-                    split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
-                    include_test_frequency=test_on == "test",
-                )
-                target_transform = None
+            fold_profiler = RuntimeProfiler(profile_interval_seconds, cuda_enabled=not cpu) if profile else None
+            preprocess_time = train_time = None
+            try:
+                if fold_profiler is not None:
+                    fold_profiler.start()
+                start_time = datetime.now()
+                if frequency_data_dirs is None:
+                    data, target_transform = preprocess_data(
+                        data_dir,
+                        seed=seed,
+                        debug=debug,
+                        load_cache=load_cache,
+                        generate_cache=generate_cache,
+                        cv_repetitions=cv_repetitions,
+                        repetition_index=repetition,
+                        train_size=train_size,
+                        cv_folds=cv_folds,
+                        fold_index=fold_index,
+                        pretrained_imputation_model=pretrained_imputation_model,
+                        runmode=mode,
+                        complete_train=complete_train,
+                        target_transform=source_transform,
+                        split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
+                    )
+                else:
+                    if mode != RunMode.classification:
+                        raise ValueError("Mixed-frequency mode currently supports classification only.")
+                    data = preprocess_mixed_frequency_data(
+                        frequency_data_dirs,
+                        file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                        preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
+                        use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
+                        vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                        modality_mapping=_query_gin("preprocess.modality_mapping", {}),
+                        selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
+                        seed=seed,
+                        debug=debug,
+                        cv_repetitions=cv_repetitions,
+                        repetition_index=repetition,
+                        train_size=train_size,
+                        cv_folds=cv_folds,
+                        fold_index=fold_index,
+                        label=_query_gin("preprocess.label"),
+                        split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
+                        include_test_frequency=test_on == "test",
+                    )
+                    target_transform = None
+            except Exception:
+                _finish_fold_profile(fold_profiler, repetition_fold_dir / "profile.json")
+                raise
             preprocess_time = datetime.now() - start_time
-            start_time = datetime.now()
-            train_kwargs = dict(
-                log_dir=repetition_fold_dir,
-                eval_only=eval_only,
-                load_weights=load_weights,
-                source_dir=paired_source_dir,
-                reproducible=reproducible,
-                test_on=test_on,
-                mode=mode,
-                cpu=cpu,
-                verbose=verbose,
-                use_wandb=wandb,
-                train_only=complete_train,
-                target_transform=target_transform,
-                mixed_seed=seed + repetition * 1009 + fold_index * 9176,
-            )
-            if fold_profiler is not None:
-                train_kwargs["profiler"] = fold_profiler
-            agg_loss += train_common(data, **train_kwargs)
+            try:
+                start_time = datetime.now()
+                train_kwargs = dict(
+                    log_dir=repetition_fold_dir,
+                    eval_only=eval_only,
+                    load_weights=load_weights,
+                    source_dir=paired_source_dir,
+                    reproducible=reproducible,
+                    test_on=test_on,
+                    mode=mode,
+                    cpu=cpu,
+                    verbose=verbose,
+                    use_wandb=wandb,
+                    train_only=complete_train,
+                    target_transform=target_transform,
+                    mixed_seed=seed + repetition * 1009 + fold_index * 9176,
+                )
+                if fold_profiler is not None:
+                    train_kwargs["profiler"] = fold_profiler
+                agg_loss += train_common(data, **train_kwargs)
+            except Exception:
+                _finish_fold_profile(
+                    fold_profiler,
+                    repetition_fold_dir / "profile.json",
+                    preprocess_time=preprocess_time,
+                )
+                raise
             train_time = datetime.now() - start_time
+            _finish_fold_profile(
+                fold_profiler,
+                repetition_fold_dir / "profile.json",
+                preprocess_time=preprocess_time,
+                procedure_time=train_time,
+            )
 
             log_full_line(
                 f"FINISHED FOLD {fold_index}| PREPROCESSING DURATION {preprocess_time}| PROCEDURE DURATION {train_time}",
@@ -206,16 +225,6 @@ def execute_repeated_cv(
 
             with open(repetition_fold_dir / "durations.json", "w") as f:
                 json.dump(durations, f, cls=JsonResultLoggingEncoder)
-            if fold_profiler is not None:
-                fold_profiler.stop()
-                fold_profiler.write(
-                    repetition_fold_dir / "profile.json",
-                    existing_fold_timings={
-                        "unit": "seconds",
-                        "preprocessing": preprocess_time.total_seconds(),
-                        "procedure": train_time.total_seconds(),
-                    },
-                )
             if wandb:
                 wandb_log({"Iteration": repetition * cv_folds_to_train + fold_index})
             if repetition * cv_folds_to_train + fold_index > 1:
@@ -238,3 +247,25 @@ def _query_gin(name: str, default=None):
         return resolve_gin_value(gin.query_parameter(name))
     except (KeyError, ValueError):
         return default
+
+
+def _finish_fold_profile(
+    profiler: Optional[RuntimeProfiler],
+    path: Path,
+    *,
+    preprocess_time=None,
+    procedure_time=None,
+) -> None:
+    if profiler is None:
+        return
+    try:
+        profiler.stop()
+        timings = {"unit": "seconds"}
+        if preprocess_time is not None:
+            timings["preprocessing"] = preprocess_time.total_seconds()
+        if procedure_time is not None:
+            timings["procedure"] = procedure_time.total_seconds()
+        profiler.write(path, existing_fold_timings=timings)
+    except Exception:
+        # Profiling is auxiliary and must not hide a training or preprocessing error.
+        logging.warning("Failed to finalize profiling output at %s", path, exc_info=True)
