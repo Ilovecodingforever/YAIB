@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+import json
 
 import numpy as np
 import polars as pl
@@ -92,9 +93,13 @@ def test_cli_parses_mixed_frequency_directories(tmp_path):
             f"1h={dirs['1h']}",
             f"5min={dirs['5min']}",
             f"15min={dirs['15min']}",
+            "--profile",
+            "--profile-interval",
+            "0.02",
         ]
     )
     assert set(args.mixed_frequency_dirs) == {"1h", "5min", "15min"}
+    assert args.profile is True and args.profile_interval == 0.02
 
 
 def test_cli_rejects_invalid_mixed_paths_and_unsupported_options(tmp_path):
@@ -475,3 +480,69 @@ def test_single_frequency_cv_dispatch_remains_unchanged(tmp_path, monkeypatch):
     assert calls["preprocess"][1]["split_manifest_path"].name == "split_manifest.parquet"
     assert calls["train"][0] == {"legacy": True}
     assert calls["train"][1]["target_transform"] == "target-transform"
+
+
+def test_profile_writes_cpu_fold_output_without_changing_results_or_epochs(tmp_path, monkeypatch):
+    data = preprocess(tmp_path / "data")
+    monkeypatch.setattr(cross_validation_module, "preprocess_mixed_frequency_data", lambda *args, **kwargs: data)
+    gin.bind_parameter("preprocess.file_names", FILES)
+    gin.bind_parameter("preprocess.preprocessor", PolarsClassificationPreprocessor)
+    gin.bind_parameter("preprocess.use_static", True)
+    gin.bind_parameter("preprocess.vars", VARS)
+    gin.bind_parameter("CommonPolarsDataset.vars", VARS)
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("train_common.model", LSTMNet)
+    gin.bind_parameter("train_common.epochs", 2)
+    gin.bind_parameter("train_common.batch_size", 2)
+    gin.bind_parameter("train_common.num_workers", 0)
+    gin.bind_parameter("train_common.ram_cache", False)
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+
+    observed_epochs = []
+    original_iter = MixedFrequencyPairSampler.__iter__
+
+    def record_sampler_epoch(sampler):
+        observed_epochs.append(sampler.epoch)
+        return original_iter(sampler)
+
+    monkeypatch.setattr(MixedFrequencyPairSampler, "__iter__", record_sampler_epoch)
+    frequency_dirs = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
+
+    def run_once(log_dir, profile):
+        return cross_validation_module.execute_repeated_cv(
+            tmp_path / "target",
+            log_dir,
+            seed=29,
+            cv_repetitions=1,
+            cv_folds=1,
+            cv_repetitions_to_train=1,
+            cv_folds_to_train=1,
+            mode=RunMode.classification,
+            cpu=True,
+            frequency_data_dirs=frequency_dirs,
+            profile=profile,
+            profile_interval_seconds=0.01,
+        )
+
+    unprofiled_result = run_once(tmp_path / "unprofiled", False)
+    assert observed_epochs == [0, 1]
+    assert not (tmp_path / "unprofiled" / "repetition_0" / "fold_0" / "profile.json").exists()
+    observed_epochs.clear()
+    profiled_result = run_once(tmp_path / "profiled", True)
+    assert observed_epochs == [0, 1]
+    assert profiled_result == pytest.approx(unprofiled_result, rel=1e-6, abs=1e-6)
+
+    profile_path = tmp_path / "profiled" / "repetition_0" / "fold_0" / "profile.json"
+    profile = json.loads(profile_path.read_text())
+    assert profile["configuration"]["enabled"] is True
+    assert profile["existing_fold_timings"]["unit"] == "seconds"
+    assert {phase["phase"] for phase in profile["phase_timings"]} == {"train", "validation", "test"}
+    assert all(phase["wall_time_seconds"] >= 0 for phase in profile["phase_timings"])
+    assert profile["memory"]["unit"] == "bytes"
+    assert profile["memory"]["peak_aggregate_rss"] > 0
+    assert isinstance(profile["gpu"]["available"], bool)
+    if profile["gpu"]["available"]:
+        assert profile["gpu"]["peak_allocated"] is not None
+        assert profile["gpu"]["peak_reserved"] is not None

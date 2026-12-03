@@ -12,6 +12,7 @@ from icu_benchmarks.data.split_process_data import preprocess_data, preprocess_m
 from icu_benchmarks.data.target_transform import TargetTransform
 from icu_benchmarks.models.train import train_common
 from icu_benchmarks.models.utils import JsonResultLoggingEncoder
+from icu_benchmarks.profiling import RuntimeProfiler
 from icu_benchmarks.paired_inference import (
     PAIRED_FOLDS,
     PAIRED_REPETITIONS,
@@ -51,6 +52,8 @@ def execute_repeated_cv(
     complete_train: bool = False,
     paired_fold_eval: bool = False,
     frequency_data_dirs: Optional[dict[str, Path]] = None,
+    profile: bool = False,
+    profile_interval_seconds: float = 0.1,
 ) -> float:
     """Preprocesses data and trains a model for each fold.
 
@@ -78,6 +81,8 @@ def execute_repeated_cv(
         pretrained_imputation_model: Use a pretrained imputation model.
         cpu: Whether to run on CPU.
         verbose: Enable detailed logging.
+        profile: Enable optional per-fold runtime and resource profiling.
+        profile_interval_seconds: Process-memory sampling interval for profiling.
     Returns:
         The average native-unit MSE for regression, or loss for other run modes.
     """
@@ -123,6 +128,9 @@ def execute_repeated_cv(
                 paired_source_dir = source_dir.parent.parent / f"repetition_{repetition}" / f"fold_{fold_index}"
                 checkpoint_file(paired_source_dir)
 
+            fold_profiler = RuntimeProfiler(profile_interval_seconds) if profile else None
+            if fold_profiler is not None:
+                fold_profiler.start()
             start_time = datetime.now()
             if frequency_data_dirs is None:
                 data, target_transform = preprocess_data(
@@ -167,8 +175,7 @@ def execute_repeated_cv(
                 target_transform = None
             preprocess_time = datetime.now() - start_time
             start_time = datetime.now()
-            agg_loss += train_common(
-                data,
+            train_kwargs = dict(
                 log_dir=repetition_fold_dir,
                 eval_only=eval_only,
                 load_weights=load_weights,
@@ -183,6 +190,9 @@ def execute_repeated_cv(
                 target_transform=target_transform,
                 mixed_seed=seed + repetition * 1009 + fold_index * 9176,
             )
+            if fold_profiler is not None:
+                train_kwargs["profiler"] = fold_profiler
+            agg_loss += train_common(data, **train_kwargs)
             train_time = datetime.now() - start_time
 
             log_full_line(
@@ -196,6 +206,16 @@ def execute_repeated_cv(
 
             with open(repetition_fold_dir / "durations.json", "w") as f:
                 json.dump(durations, f, cls=JsonResultLoggingEncoder)
+            if fold_profiler is not None:
+                fold_profiler.stop()
+                fold_profiler.write(
+                    repetition_fold_dir / "profile.json",
+                    existing_fold_timings={
+                        "unit": "seconds",
+                        "preprocessing": preprocess_time.total_seconds(),
+                        "procedure": train_time.total_seconds(),
+                    },
+                )
             if wandb:
                 wandb_log({"Iteration": repetition * cv_folds_to_train + fold_index})
             if repetition * cv_folds_to_train + fold_index > 1:

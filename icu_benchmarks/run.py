@@ -288,6 +288,8 @@ def main(my_args=tuple(sys.argv[1:])):
         wandb=args.wandb_sweep,
         complete_train=args.complete_train,
         paired_fold_eval=paired_fold_eval,
+        profile=args.profile,
+        profile_interval_seconds=args.profile_interval,
     )
 
     log_full_line("FINISHED TRAINING", level=logging.INFO, char="=", num_newlines=3)

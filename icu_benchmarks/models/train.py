@@ -35,6 +35,7 @@ from icu_benchmarks.data.mixed_frequency import (
 )
 from icu_benchmarks.models import DLModel, MLModelClassifier, MLModelRegression
 from icu_benchmarks.models.utils import JSONMetricsLogger, save_config_file
+from icu_benchmarks.profiling import RuntimeProfiler
 
 cpu_core_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
 cpu_core_count = 1 if not cpu_core_count else cpu_core_count  #  os.cpu_count possibly None
@@ -80,6 +81,7 @@ def train_common(
     persistent_workers: bool = False,
     target_transform: Optional[TargetTransform] = None,
     mixed_seed: int = 0,
+    profiler: Optional[RuntimeProfiler] = None,
 ):
     """Common wrapper to train all benchmarked models.
 
@@ -262,6 +264,8 @@ def train_common(
     ]
     if verbose:
         callbacks.append(TQDMProgressBar(refresh_rate=min(100, len(train_loader) // 2)))
+    if profiler is not None:
+        callbacks.append(profiler.callback())
     if precision in (16, "16-mixed", "bf16", "bf16-mixed"):
         torch.set_float32_matmul_precision("high")
 

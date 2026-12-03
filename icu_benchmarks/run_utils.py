@@ -178,6 +178,18 @@ def build_parser() -> ArgumentParser:
         metavar="FREQUENCY=PATH",
         help="Mixed-frequency directories: 1h=PATH 5min=PATH 15min=PATH.",
     )
+    parser.add_argument(
+        "--profile",
+        default=False,
+        action=BOA,
+        help="Record optional per-fold runtime and resource profiling.",
+    )
+    parser.add_argument(
+        "--profile-interval",
+        type=float,
+        default=0.1,
+        help="Process-memory sampling interval in seconds when profiling is enabled.",
+    )
     return parser
 
 
@@ -186,6 +198,8 @@ def parse_args(args: Sequence[str]) -> Namespace:
     parser = build_parser()
     parsed = parser.parse_args(args)
     parsed.eval = parsed.eval or parsed.command == "evaluate"
+    if parsed.profile_interval <= 0:
+        parser.error("--profile-interval must be positive")
     if parsed.mixed_frequency_dirs is not None:
         parsed.mixed_frequency_dirs = _parse_mixed_frequency_dirs(parsed.mixed_frequency_dirs, parser)
         if parsed.generate_cache or parsed.load_cache:
