@@ -95,6 +95,22 @@ def write_manifests(run, partitions=None, missing=(), seed=7, sha="abc", overrid
             pd.DataFrame(rows).to_parquet(path)
 
 
+def write_metadata(run, source, status="completed", **extra):
+    payload = {
+        "schema_version": 1,
+        "tuning_requested": source == "current_run_tuning",
+        "hyperparameter_source": source,
+        "tuning_status": status,
+        "tuning_budget": 30,
+        "completed_trials": 30 if source == "current_run_tuning" and status == "completed" else 0,
+        "trial_count": 30 if source == "current_run_tuning" and status == "completed" else 0,
+        "selected_hyperparameters": {},
+        "checkpoint_source": None,
+    }
+    payload.update(extra)
+    (run / "tuning_metadata.json").write_text(json.dumps(payload))
+
+
 def test_tuning_status_requires_provenance_and_complete_trials(notebook_namespace):
     namespace, root = notebook_namespace
     key = ("hirid", "h12", "1h", "LSTM")
@@ -147,6 +163,56 @@ def test_tuning_status_handles_resumed_and_checkpoint_configurations(notebook_na
         "tune_hyperparameters.n_calls = 30\ntune_hyperparameters.checkpoint = \\\"previous/hyperparameter_tuning_logs.db\\\"\n"
     )
     assert namespace["tuning_status"](checkpoint) == "Tuned"
+
+
+def test_explicit_metadata_takes_precedence_and_preserves_provenance_labels(notebook_namespace):
+    namespace, root = notebook_namespace
+    key = ("hirid", "h48", "1h", "LSTM")
+    current = make_run(root, key, tuning="untuned")
+    write_metadata(current, "current_run_tuning")
+    assert namespace["tuning_status"](current) == "Tuned"
+    reused = make_run(root, key, run_name="reused", tuning="tuned")
+    write_metadata(reused, "reused_tuned")
+    assert namespace["tuning_status"](reused) == "Reused tuned"
+    incomplete = make_run(root, key, run_name="incomplete_tuning", tuning="tuned")
+    write_metadata(incomplete, "current_run_tuning", status="incomplete")
+    assert namespace["tuning_status"](incomplete) == "Incomplete tuning"
+    conflicting = make_run(root, key, run_name="conflicting", tuning="tuned")
+    write_metadata(conflicting, "random_sampling")
+    assert namespace["tuning_status"](conflicting) == "Untuned"
+    malformed = make_run(root, key, run_name="malformed_metadata", tuning="tuned")
+    (malformed / "tuning_metadata.json").write_text("{")
+    assert namespace["tuning_status"](malformed) == "Tuned"
+
+
+def test_selection_prefers_current_tuning_and_allows_explicit_unknown_override(notebook_namespace):
+    namespace, root = notebook_namespace
+    key = ("miiv", "h12", "1h", "LSTM")
+    current = make_run(root, key, run_name="current", tuning="untuned")
+    write_metadata(current, "current_run_tuning")
+    reused = make_run(root, key, run_name="reused", tuning="tuned")
+    write_metadata(reused, "reused_tuned")
+    selected = namespace["choose_run"](key)
+    assert selected["selected"] is True
+    assert selected["tuning"] == "Tuned"
+    unknown_key = ("miiv", "h48", "1h", "LSTM")
+    unknown = make_run(root, unknown_key, tuning=None)
+    write_metadata(unknown, "unknown", status="unknown")
+    namespace["RUN_OVERRIDES"] = {unknown_key: unknown}
+    selected = namespace["choose_run"](unknown_key)
+    assert selected["selected"] is True
+    assert selected["tuning"] == "Unknown"
+
+
+def test_config_root_is_found_from_notebooks_directory(notebook_namespace, monkeypatch):
+    namespace, _ = notebook_namespace
+    monkeypatch.delenv("YAIB_CONFIG_ROOT", raising=False)
+    monkeypatch.chdir(NOTEBOOK.parent)
+    notebook = nbformat.read(NOTEBOOK, as_version=4)
+    config_cell = next(cell for cell in notebook.cells if cell.get("id") == "configuration")
+    isolated = {}
+    exec("".join(config_cell.source), isolated)
+    assert isolated["CONFIG_ROOT"] == NOTEBOOK.parents[1] / "configs"
 
 
 def test_selection_filters_untuned_and_requires_overrides(notebook_namespace):

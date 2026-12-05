@@ -34,7 +34,7 @@ from icu_benchmarks.data.mixed_frequency import (
     MixedFrequencyValidationSampler,
 )
 from icu_benchmarks.models import DLModel, MLModelClassifier, MLModelRegression
-from icu_benchmarks.models.utils import JSONMetricsLogger, save_config_file
+from icu_benchmarks.models.utils import JSONMetricsLogger, ensure_tuning_metadata, save_config_file
 from icu_benchmarks.profiling import RuntimeProfiler
 
 cpu_core_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -136,6 +136,7 @@ def train_common(
     logging.info(f"Using dataset class: {dataset_class.__name__}.")
     logging.info(f"Logging to directory: {log_dir}.")
     save_config_file(log_dir)  # We save the operative config before and also after training
+    ensure_tuning_metadata(log_dir)
     train_sampler = None
     val_sampler = None
     if mixed_frequency:

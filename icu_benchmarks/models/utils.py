@@ -29,6 +29,30 @@ def save_config_file(log_dir):
         f.write(gin.operative_config_str())
 
 
+def ensure_tuning_metadata(log_dir):
+    """Create conservative provenance for training paths that skip the tuner."""
+    metadata_path = log_dir / "tuning_metadata.json"
+    if metadata_path.exists():
+        return
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "tuning_requested": None,
+                "hyperparameter_source": "unknown",
+                "tuning_budget": None,
+                "completed_trials": 0,
+                "trial_count": 0,
+                "selected_hyperparameters": {},
+                "checkpoint_source": None,
+                "tuning_status": "unknown",
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
 def create_optimizer(name: str, model: Module, lr: float, momentum: float = 0) -> Optimizer:
     """creates the specified optimizer with the given parameters
 

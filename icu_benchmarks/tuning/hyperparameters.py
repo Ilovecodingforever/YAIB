@@ -1,6 +1,8 @@
 import json
+import functools
 import gin
 import logging
+import sqlite3
 from logging import NOTSET
 import matplotlib.pyplot as plt
 import numpy as np
@@ -19,6 +21,141 @@ from optuna.visualization import plot_param_importances, plot_optimization_histo
 
 TUNE = 25
 logging.addLevelName(25, "TUNE")
+
+
+def _write_tuning_metadata(log_dir, metadata):
+    path = Path(log_dir) / "tuning_metadata.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(metadata, indent=2, sort_keys=True))
+    temporary.replace(path)
+
+
+def _configured_tuning_budget():
+    try:
+        value = gin.query_parameter("tune_hyperparameters.n_calls")
+        return int(value) if value is not gin.REQUIRED else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _decode_optuna_value(value):
+    try:
+        return json.loads(value)
+    except (TypeError, json.JSONDecodeError):
+        return value
+
+
+def _study_summary(path):
+    if path is None or not Path(path).is_file():
+        return {"available": False, "valid": False, "trial_count": 0, "completed_trials": 0, "selected_hyperparameters": {}}
+    try:
+        with sqlite3.connect(path) as connection:
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            required = {"trials", "trial_params", "trial_values"}
+            if not required.issubset(tables):
+                return {"available": True, "valid": False, "trial_count": 0, "completed_trials": 0, "selected_hyperparameters": {}}
+            rows = connection.execute(
+                "SELECT t.trial_id, t.state, tv.value "
+                "FROM trials AS t LEFT JOIN trial_values AS tv ON tv.trial_id = t.trial_id"
+            ).fetchall()
+            parameter_rows = connection.execute("SELECT trial_id, param_name, param_value FROM trial_params").fetchall()
+    except (OSError, sqlite3.Error):
+        return {"available": True, "valid": False, "trial_count": 0, "completed_trials": 0, "selected_hyperparameters": {}}
+    complete = [row for row in rows if row[1] == "COMPLETE"]
+    valid = bool(rows) and all(row[2] is not None for row in complete)
+    if valid and complete:
+        best_trial = min(complete, key=lambda row: row[2])
+        selected = {
+            name: _decode_optuna_value(value)
+            for trial_id, name, value in parameter_rows
+            if trial_id == best_trial[0]
+        }
+    else:
+        selected = {}
+    return {
+        "available": True,
+        "valid": valid,
+        "trial_count": len(rows),
+        "completed_trials": len(complete),
+        "selected_hyperparameters": selected,
+        "states": {state: sum(row[1] == state for row in rows) for state in {row[1] for row in rows}},
+    }
+
+
+def _initial_tuning_metadata(do_tune, checkpoint):
+    return {
+        "schema_version": 1,
+        "tuning_requested": bool(do_tune),
+        "hyperparameter_source": "current_run_tuning" if do_tune else "unknown",
+        "tuning_budget": _configured_tuning_budget(),
+        "completed_trials": 0,
+        "trial_count": 0,
+        "selected_hyperparameters": {},
+        "checkpoint_source": str(checkpoint) if checkpoint else None,
+        "tuning_status": "in_progress",
+    }
+
+
+def _final_tuning_metadata(log_dir, do_tune, checkpoint, failure=False):
+    local = _study_summary(Path(log_dir) / "hyperparameter_tuning_logs.db")
+    checkpoint_summary = _study_summary(checkpoint)
+    summary = local if local["available"] else checkpoint_summary
+    configured_budget = _configured_tuning_budget()
+    metadata = _initial_tuning_metadata(do_tune, checkpoint)
+    metadata.update({
+        "tuning_budget": configured_budget,
+        "completed_trials": summary.get("completed_trials", 0),
+        "trial_count": summary.get("trial_count", 0),
+        "selected_hyperparameters": summary.get("selected_hyperparameters", {}),
+    })
+    if failure:
+        metadata.update({"hyperparameter_source": "current_run_tuning" if do_tune else "unknown", "tuning_status": "failed"})
+    elif do_tune:
+        if not local["available"]:
+            metadata.update({"hyperparameter_source": "fixed_hyperparameters", "tuning_status": "not_applicable"})
+        elif local["valid"] and local["trial_count"] == local["completed_trials"]:
+            metadata.update({"hyperparameter_source": "current_run_tuning", "tuning_status": "completed"})
+        else:
+            metadata.update({"hyperparameter_source": "current_run_tuning", "tuning_status": "incomplete"})
+    elif checkpoint:
+        metadata.update({"hyperparameter_source": "reused_tuned", "tuning_status": "completed" if checkpoint_summary["valid"] else "unknown"})
+    elif local["valid"] and local["trial_count"] == local["completed_trials"] == 1 and summary["selected_hyperparameters"]:
+        metadata.update({"hyperparameter_source": "random_sampling", "tuning_status": "completed"})
+    elif not local["available"]:
+        metadata.update({"hyperparameter_source": "fixed_hyperparameters", "tuning_status": "not_applicable"})
+    else:
+        metadata.update({"hyperparameter_source": "unknown", "tuning_status": "unknown"})
+    return metadata
+
+
+def _record_tuning_metadata(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        do_tune = kwargs.get("do_tune", args[0] if args else False)
+        log_dir = kwargs.get("log_dir", args[2] if len(args) > 2 else None)
+        checkpoint = kwargs.get("checkpoint", None)
+        if log_dir is not None:
+            try:
+                _write_tuning_metadata(log_dir, _initial_tuning_metadata(do_tune, checkpoint))
+            except OSError as exc:
+                logging.warning("Could not write tuning metadata: %s", exc)
+        try:
+            result = function(*args, **kwargs)
+        except Exception:
+            if log_dir is not None:
+                try:
+                    _write_tuning_metadata(log_dir, _final_tuning_metadata(log_dir, do_tune, checkpoint, failure=True))
+                except OSError as exc:
+                    logging.warning("Could not write failed tuning metadata: %s", exc)
+            raise
+        if log_dir is not None:
+            try:
+                _write_tuning_metadata(log_dir, _final_tuning_metadata(log_dir, do_tune, checkpoint))
+            except OSError as exc:
+                logging.warning("Could not write tuning metadata: %s", exc)
+        return result
+
+    return wrapped
 
 
 @gin.configurable("tune_hyperparameters_deprecated")
@@ -178,6 +315,7 @@ def choose_and_bind_hyperparameters_scikit_optimize(
     bind_gin_params(hyperparams_names, res.x)
 
 
+@_record_tuning_metadata
 @gin.configurable("tune_hyperparameters")
 def choose_and_bind_hyperparameters_optuna(
     do_tune: bool,
