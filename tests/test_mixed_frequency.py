@@ -65,7 +65,7 @@ def frequency_dirs(tmp_path: Path) -> dict[str, Path]:
     return dirs
 
 
-def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None):
+def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None, train_size=None):
     return preprocess_mixed_frequency_data(
         frequency_dirs(tmp_path),
         file_names=FILES,
@@ -77,6 +77,7 @@ def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None):
         cv_folds=2,
         repetition_index=0,
         fold_index=0,
+        train_size=train_size,
         split_manifest_path=manifest,
         include_test_frequency=include_test_frequency,
     )
@@ -196,6 +197,11 @@ def test_mismatched_ids_and_labels_are_rejected(tmp_path):
             cv_repetitions=2,
             cv_folds=2,
         )
+
+
+def test_mixed_preprocessing_accepts_existing_train_size_argument(tmp_path):
+    data = preprocess(tmp_path / "train_size", train_size=0.75)
+    assert data.train["1h"][Segment.outcome].height > data.test["15min"][Segment.outcome].height
 
 
 def test_preprocessing_uses_training_views_only_and_is_frequency_local(tmp_path):
@@ -481,6 +487,43 @@ def test_single_frequency_cv_dispatch_remains_unchanged(tmp_path, monkeypatch):
     assert calls["preprocess"][1]["split_manifest_path"].name == "split_manifest.parquet"
     assert calls["train"][0] == {"legacy": True}
     assert calls["train"][1]["target_transform"] == "target-transform"
+
+
+def test_default_unscoped_preprocessor_macro_works_in_mixed_cv(tmp_path, monkeypatch):
+    gin.parse_config("preprocess.preprocessor = @base_classification_preprocessor")
+    gin.bind_parameter("preprocess.file_names", FILES)
+    gin.bind_parameter("preprocess.vars", VARS)
+    gin.bind_parameter("preprocess.use_static", True)
+    calls = {}
+
+    def fake_preprocess(data_dirs, **kwargs):
+        calls["preprocess"] = (data_dirs, kwargs)
+        return {"synthetic": True}
+
+    def fake_train(data, **kwargs):
+        calls["train"] = (data, kwargs)
+        return 0.0
+
+    monkeypatch.setattr(cross_validation_module, "preprocess_mixed_frequency_data", fake_preprocess)
+    monkeypatch.setattr(cross_validation_module, "train_common", fake_train)
+    frequency_dirs = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
+
+    result = cross_validation_module.execute_repeated_cv(
+        tmp_path / "target",
+        tmp_path / "logs",
+        seed=17,
+        cv_repetitions=1,
+        cv_folds=1,
+        cv_repetitions_to_train=1,
+        cv_folds_to_train=1,
+        mode=RunMode.classification,
+        cpu=True,
+        frequency_data_dirs=frequency_dirs,
+    )
+
+    assert result == 0.0
+    assert calls["preprocess"][1]["preprocessor"] is PolarsClassificationPreprocessor
+    assert calls["train"][0] == {"synthetic": True}
 
 
 def test_profile_writes_cpu_fold_output_without_changing_results_or_epochs(tmp_path, monkeypatch):

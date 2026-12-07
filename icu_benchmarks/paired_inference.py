@@ -29,6 +29,11 @@ def resolve_gin_value(value: Any) -> Any:
     """Resolve a Gin macro returned as a ConfigurableReference."""
     if not isinstance(value, gin.config.ConfigurableReference):
         return value
+    if not value.scopes:
+        try:
+            return gin.get_configurable(value.selector)
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"Cannot resolve Gin macro: {value}") from error
     if len(value.scopes) != 1:
         raise ValueError(f"Cannot resolve scoped Gin macro: {value}")
     try:
