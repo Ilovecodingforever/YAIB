@@ -199,6 +199,27 @@ def test_mismatched_ids_and_labels_are_rejected(tmp_path):
         )
 
 
+def test_label_swap_with_unchanged_class_counts_is_rejected(tmp_path):
+    dirs = frequency_dirs(tmp_path)
+    outcome = pl.read_parquet(dirs["5min"] / "outc.parquet").with_columns(
+        pl.when(pl.col("stay_id").is_in([2, 3]))
+        .then(1 - pl.col("label"))
+        .otherwise(pl.col("label"))
+        .alias("label")
+    )
+    outcome.write_parquet(dirs["5min"] / "outc.parquet")
+    with pytest.raises(ValueError, match="labels|stay IDs"):
+        preprocess_mixed_frequency_data(
+            dirs,
+            file_names=FILES,
+            preprocessor=PolarsClassificationPreprocessor,
+            use_static=True,
+            vars=VARS,
+            cv_repetitions=2,
+            cv_folds=2,
+        )
+
+
 def test_mixed_preprocessing_accepts_existing_train_size_argument(tmp_path):
     data = preprocess(tmp_path / "train_size", train_size=0.75)
     assert data.train["1h"][Segment.outcome].height > data.test["15min"][Segment.outcome].height
@@ -255,6 +276,26 @@ def mixed_dataset():
         "5min": PredictionPolarsDataset(synthetic_view([4, 4, 4, 4]), vars={**VARS, "STATIC": []}, ram_cache=False),
     }
     return MixedFrequencyDataset(views)
+
+
+def test_mixed_dataset_checks_and_caches_equal_class_weights():
+    dataset = mixed_dataset()
+    assert dataset.get_balance() == [1.0, 1.0]
+    assert dataset.get_balance() == [1.0, 1.0]
+
+
+def test_mixed_dataset_rejects_different_class_weights():
+    views = {
+        "1h": PredictionPolarsDataset(
+            synthetic_view([2, 2, 2, 2], labels=(0, 0, 0, 1)), vars={**VARS, "STATIC": []}, ram_cache=False
+        ),
+        "5min": PredictionPolarsDataset(
+            synthetic_view([4, 4, 4, 4], labels=(0, 1, 1, 1)), vars={**VARS, "STATIC": []}, ram_cache=False
+        ),
+    }
+    dataset = MixedFrequencyDataset(views)
+    with pytest.raises(ValueError, match="class weights differ"):
+        dataset.get_balance()
 
 
 def test_sampler_is_epoch_seeded_reproducible_and_worker_safe():
@@ -628,23 +669,30 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
     original_step_fn = DLPredictionWrapper.step_fn
 
     def record_model_input(model, element, step_prefix=""):
-        if step_prefix in ("train", "val") and not (
+        if step_prefix in ("train", "val", "test") and not (
             step_prefix == "val" and model.trainer.sanity_checking
         ):
             values, labels, mask = element
             for row in range(values.shape[0]):
                 label_positions = torch.where(mask[row])[0].tolist()
                 first_value = int(round(float(values[row, 0, 0].item())))
+                if step_prefix == "test":
+                    patient = (first_value - 1500) // 1000
+                    frequency = 15
+                else:
+                    patient = first_value // 1000
+                    frequency = (first_value % 1000) // 100
                 records.append(
                     {
                         "split": step_prefix,
                         "epoch": int(model.current_epoch),
-                        "patient": first_value // 1000,
-                        "frequency": (first_value % 1000) // 100,
+                        "patient": patient,
+                        "frequency": frequency,
                         "shape": tuple(values[row].shape),
                         "label_positions": label_positions,
                         "label_count": int(mask[row].sum().item()),
                         "masked_labels": labels[row, mask[row]].tolist(),
+                        "batch_size": int(values.shape[0]),
                     }
                 )
         return original_step_fn(model, element, step_prefix)
@@ -667,7 +715,7 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
             mode=RunMode.classification,
             epochs=2,
             patience=2,
-            batch_size=2,  # Five patients => an intentionally incomplete final batch.
+            batch_size=4,  # Five patients => an intentionally incomplete final train batch.
             cpu=True,
             num_workers=0,
             ram_cache=False,
@@ -702,6 +750,7 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
             record["label_positions"] == [1 if record["frequency"] == 1 else 3]
             for record in train
         )
+        assert sorted(record["batch_size"] for record in train) == [1, 4, 4, 4, 4]
 
         validation = [
             record for record in first_records if record["split"] == "val" and record["epoch"] == epoch
@@ -711,3 +760,12 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
             (patient, frequency) for patient in range(n_patients) for frequency in (1, 5)
         ]
         assert all(record["label_positions"] == [1 if record["frequency"] == 1 else 3] for record in validation)
+        assert sorted(record["batch_size"] for record in validation) == [2, 2, 4, 4, 4, 4, 4, 4, 4, 4]
+
+    test_records = [record for record in first_records if record["split"] == "test"]
+    assert len(test_records) == n_patients
+    assert sorted(record["patient"] for record in test_records) == list(range(n_patients))
+    assert {record["frequency"] for record in test_records} == {15}
+    assert {record["batch_size"] for record in test_records} == {n_patients}
+    assert all(record["shape"] == (3, 1) for record in test_records)
+    assert all(record["label_positions"] == [2] and record["label_count"] == 1 for record in test_records)

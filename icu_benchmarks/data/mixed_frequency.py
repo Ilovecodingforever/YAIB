@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterator
 
+import numpy as np
 import torch
 from torch import Tensor
 from torch.utils.data import Dataset, Sampler
@@ -52,6 +53,7 @@ class MixedFrequencyDataset(Dataset):
             if list(dataset._stay_order) != self._stay_order:
                 raise ValueError(f"Stay ordering differs for mixed-frequency view {frequency!r}.")
         self._epoch = 0
+        self._balance: list[float] | None = None
 
     def __len__(self) -> int:
         return len(self._stay_order)
@@ -61,7 +63,20 @@ class MixedFrequencyDataset(Dataset):
 
     def get_balance(self) -> list:
         # Each patient has one label; frequency views must not duplicate class counts.
-        return self.datasets[self.frequencies[0]].get_balance()
+        if self._balance is None:
+            balances = {frequency: self.datasets[frequency].get_balance() for frequency in self.frequencies}
+            reference_frequency = self.frequencies[0]
+            reference_balance = balances[reference_frequency]
+            for frequency, balance in balances.items():
+                try:
+                    np.testing.assert_allclose(balance, reference_balance, rtol=1e-12, atol=1e-12)
+                except AssertionError as error:
+                    raise ValueError(
+                        "Mixed-frequency class weights differ: "
+                        f"{reference_frequency}={reference_balance}, {frequency}={balance}"
+                    ) from error
+            self._balance = list(reference_balance)
+        return list(self._balance)
 
     def set_epoch(self, epoch: int) -> None:
         self._epoch = epoch

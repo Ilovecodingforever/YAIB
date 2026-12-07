@@ -197,9 +197,7 @@ def train_common(
     )
     val_loader = DataLoader(
         val_dataset,
-        # ponytail: one validation sample per batch makes Lightning's existing
-        # batch mean exactly the patient/frequency mean required here.
-        batch_size=1 if mixed_frequency else batch_size,
+        batch_size=batch_size,
         shuffle=False,
         sampler=val_sampler,
         num_workers=num_workers,
@@ -321,7 +319,7 @@ def train_common(
     test_loader = (
         DataLoader(
             test_dataset,
-            batch_size=1 if mixed_frequency else min(batch_size * 4, len(test_dataset)),
+            batch_size=min(batch_size * 4, len(test_dataset)),
             shuffle=False,
             sampler=test_sampler if mixed_frequency else None,
             num_workers=num_workers,
