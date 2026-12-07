@@ -21,11 +21,14 @@ from torch.utils.data import DataLoader, Dataset, ConcatDataset
 
 from icu_benchmarks.constants import RunMode
 from icu_benchmarks.data.target_transform import TargetTransform
-from icu_benchmarks.data.constants import DataSplit as DataSplit
+from icu_benchmarks.data.constants import DataSegment, DataSplit as DataSplit
 from icu_benchmarks.data.loader import (
+    GRUDPredictionPandasDataset,
+    GRUDPredictionPolarsDataset,
     ImputationPandasDataset,
     PredictionPandasDataset,
     PredictionPolarsDataset,
+    _grud_reference_means,
 )
 from icu_benchmarks.data.mixed_frequency import (
     MixedFrequencyData,
@@ -146,9 +149,36 @@ def train_common(
             )
             for frequency, view in data.train.items()
         }
+        reference_means = None
+        if issubclass(dataset_class, (GRUDPredictionPandasDataset, GRUDPredictionPolarsDataset)):
+            reference_dataset = next(iter(train_views.values()))
+            train_features = list(view[DataSegment.features] for view in data.train.values())
+            if hasattr(train_features[0], "select"):
+                import polars as pl
+
+                combined_features = pl.concat(train_features, how="vertical_relaxed")
+            else:
+                import pandas as pd
+
+                combined_features = pd.concat(train_features, ignore_index=True)
+            reference_means = _grud_reference_means(combined_features, reference_dataset.vars)
+            train_views = {
+                frequency: dataset_class(
+                    {DataSplit.train: view},
+                    split=DataSplit.train,
+                    ram_cache=ram_cache,
+                    name=frequency,
+                    reference_means=reference_means,
+                )
+                for frequency, view in data.train.items()
+            }
         val_views = {
             frequency: dataset_class(
-                {DataSplit.val: view}, split=DataSplit.val, ram_cache=ram_cache, name=frequency
+                {DataSplit.val: view},
+                split=DataSplit.val,
+                ram_cache=ram_cache,
+                name=frequency,
+                **({"reference_means": reference_means} if reference_means is not None else {}),
             )
             for frequency, view in data.val.items()
         }
@@ -156,7 +186,6 @@ def train_common(
         val_dataset = MixedFrequencyDataset(val_views)
         train_sampler = MixedFrequencyPairSampler(train_dataset, seed=mixed_seed)
         val_sampler = MixedFrequencyValidationSampler(val_dataset)
-        reference_means = None
         split_kwargs = {}
     else:
         train_dataset = dataset_class(
@@ -209,7 +238,12 @@ def train_common(
     if mixed_frequency:
         # Do not iterate the sampler here: its first iteration is the epoch-0
         # training selection and must remain untouched.
-        sample_data = train_dataset[(0, 0)][0].unsqueeze(0)
+        sample_inputs = train_dataset[(0, 0)][0]
+        sample_data = (
+            [value.unsqueeze(0) for value in sample_inputs]
+            if isinstance(sample_inputs, (list, tuple))
+            else sample_inputs.unsqueeze(0)
+        )
     else:
         sample_data = next(iter(train_loader))[0]
     data_shape = tuple(value.shape for value in sample_data) if isinstance(sample_data, (list, tuple)) else sample_data.shape
@@ -300,7 +334,11 @@ def train_common(
         test_views = data.val if test_on == DataSplit.val else data.test
         test_datasets = {
             frequency: dataset_class(
-                {test_on: view}, split=test_on, ram_cache=ram_cache, name=frequency
+                {test_on: view},
+                split=test_on,
+                ram_cache=ram_cache,
+                name=frequency,
+                **({"reference_means": reference_means} if reference_means is not None else {}),
             )
             for frequency, view in test_views.items()
         }

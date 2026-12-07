@@ -17,7 +17,11 @@ from icu_benchmarks.constants import RunMode
 from icu_benchmarks import cross_validation as cross_validation_module
 from icu_benchmarks import run as run_module
 from icu_benchmarks.data.constants import DataSegment as Segment, DataSplit as Split
-from icu_benchmarks.data.loader import PredictionPolarsDataset
+from icu_benchmarks.data.loader import (
+    GRUDPredictionPolarsDataset,
+    PredictionPolarsDataset,
+    _grud_reference_means,
+)
 from icu_benchmarks.data.mixed_frequency import (
     MixedFrequencyData,
     MixedFrequencyDataset,
@@ -27,12 +31,14 @@ from icu_benchmarks.data.mixed_frequency import (
 from icu_benchmarks.data.preprocessor import PolarsClassificationPreprocessor
 from icu_benchmarks.data.split_process_data import preprocess_mixed_frequency_data
 from icu_benchmarks.models.dl_models.rnn import LSTMNet
+from icu_benchmarks.models.dl_models.grud import GRUDNet
 from icu_benchmarks.models.train import train_common
 from icu_benchmarks.run_utils import parse_args
 
 
 FILES = {Segment.dynamic: "dyn.parquet", Segment.outcome: "outc.parquet", Segment.static: "sta.parquet"}
 VARS = {"GROUP": "stay_id", "SEQUENCE": "time", "LABEL": "label", "DYNAMIC": ["x"], "STATIC": ["age"]}
+GRUD_VARS = {**VARS, "DYNAMIC": ["x"], "STATIC": ["age"]}
 
 
 @pytest.fixture(autouse=True)
@@ -270,6 +276,24 @@ def synthetic_view(lengths: list[int], labels=(0, 1, 0, 1)):
     return {Split.train: {Segment.features: pl.DataFrame(features), Segment.outcome: pl.DataFrame(outcomes)}}
 
 
+def synthetic_grud_view(lengths: list[int], labels=(0, 0, 0, 1), offset=0.0):
+    features = []
+    for stay_id, length in enumerate(lengths):
+        for timestep in range(length):
+            missing = float(timestep == 1 and stay_id % 2 == 0)
+            features.append(
+                {
+                    "stay_id": stay_id,
+                    "time": float(timestep),
+                    "x": offset + stay_id * 10.0 + timestep,
+                    "MissingIndicator_x": missing,
+                    "age": 40.0 + stay_id,
+                }
+            )
+    outcomes = [{"stay_id": stay_id, "label": labels[stay_id]} for stay_id in range(len(lengths))]
+    return {Split.train: {Segment.features: pl.DataFrame(features), Segment.outcome: pl.DataFrame(outcomes)}}
+
+
 def mixed_dataset():
     views = {
         "1h": PredictionPolarsDataset(synthetic_view([2, 2, 2, 2]), vars={**VARS, "STATIC": []}, ram_cache=False),
@@ -296,6 +320,36 @@ def test_mixed_dataset_rejects_different_class_weights():
     dataset = MixedFrequencyDataset(views)
     with pytest.raises(ValueError, match="class weights differ"):
         dataset.get_balance()
+
+
+def test_mixed_grud_padding_and_training_only_reference_means():
+    train_views = {
+        "1h": GRUDPredictionPolarsDataset(
+            synthetic_grud_view([2, 2, 2, 2], offset=0.0),
+            split=Split.train,
+            vars=GRUD_VARS,
+            time_unit="hours",
+            ram_cache=False,
+        ),
+        "5min": GRUDPredictionPolarsDataset(
+            synthetic_grud_view([4, 4, 4, 4], offset=100.0),
+            split=Split.train,
+            vars=GRUD_VARS,
+            time_unit="hours",
+            ram_cache=False,
+        ),
+    }
+    mixed = MixedFrequencyDataset(train_views)
+    inputs, labels, prediction_mask = mixed[(0, 0)]
+    values, observed, elapsed, static, sequence_mask = inputs
+
+    assert values.shape == observed.shape == elapsed.shape == (4, 1)
+    assert static.shape == (1,)
+    assert sequence_mask.tolist() == [True, True, False, False]
+    assert observed[2:].tolist() == [[0.0], [0.0]]
+    assert elapsed[2:].tolist() == [[0.0], [0.0]]
+    assert prediction_mask.tolist() == [False, True, False, False]
+    assert labels[2:].tolist() == [-1.0, -1.0]
 
 
 def test_sampler_is_epoch_seeded_reproducible_and_worker_safe():
@@ -436,6 +490,65 @@ def test_lightning_val_loss_is_equal_patient_frequency_weighted(tmp_path):
     trainer.validate(model, dataloaders=loader, verbose=False)
     observed = float(trainer.callback_metrics["val/loss"])
     assert observed == pytest.approx(expected, rel=1e-6, abs=1e-6)
+
+
+def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
+    labels = (0, 0, 0, 1)
+    dataset = MixedFrequencyDataset(
+        {
+            "1h": PredictionPolarsDataset(
+                synthetic_view([2, 2, 2, 2], labels=labels), vars={**VARS, "STATIC": []}, ram_cache=False
+            ),
+            "5min": PredictionPolarsDataset(
+                synthetic_view([4, 3, 4, 3], labels=labels), vars={**VARS, "STATIC": []}, ram_cache=False
+            ),
+        }
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=3,
+        sampler=MixedFrequencyValidationSampler(dataset),
+        drop_last=False,
+    )
+    weights = torch.tensor(dataset.get_balance(), dtype=torch.float32)
+    assert weights.tolist() == pytest.approx([2.0 / 3.0, 2.0])
+    model = LSTMNet(
+        input_size=next(iter(loader))[0].shape,
+        hidden_dim=2,
+        layer_dim=1,
+        num_classes=2,
+        run_mode=RunMode.classification,
+        epochs=1,
+        loss=F.cross_entropy,
+    )
+    model.set_weight("balanced", dataset)
+    expected_total = 0.0
+    expected_predictions = []
+    expected_targets = []
+    model.eval()
+    with torch.no_grad():
+        for values, labels_tensor, mask in loader:
+            output = model(values)
+            prediction = output[mask]
+            target = labels_tensor[mask].long()
+            expected_total += F.cross_entropy(prediction, target, weight=weights).item() * values.shape[0]
+            expected_predictions.extend(torch.softmax(prediction, dim=-1)[:, 1].tolist())
+            expected_targets.extend(target.tolist())
+    expected = expected_total / len(dataset) / len(dataset.frequencies)
+
+    trainer = Trainer(
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        accelerator="cpu",
+        devices=1,
+    )
+    trainer.validate(model, dataloaders=loader, verbose=False)
+    observed = float(trainer.callback_metrics["val/loss"])
+    assert observed == pytest.approx(expected, rel=1e-6, abs=1e-6)
+    assert len(expected_predictions) == len(expected_targets) == 8
+    assert torch.isfinite(trainer.callback_metrics["val/AUC"])
+    assert torch.isfinite(trainer.callback_metrics["val/PR"])
 
 
 def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
@@ -769,3 +882,52 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
     assert {record["batch_size"] for record in test_records} == {n_patients}
     assert all(record["shape"] == (3, 1) for record in test_records)
     assert all(record["label_positions"] == [2] and record["label_count"] == 1 for record in test_records)
+
+
+def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_path):
+    labels = (0, 0, 0, 1)
+    lengths = {"1h": [2, 2, 2, 2], "5min": [4, 3, 4, 3], "15min": [3, 3, 3, 3]}
+    offsets = {"1h": 0.0, "5min": 100.0, "15min": 1000.0}
+    split_views = {}
+    for split in (Split.train, Split.val, Split.test):
+        frequencies = ("1h", "5min") if split != Split.test else ("15min",)
+        split_views[split] = {
+            frequency: synthetic_grud_view(lengths[frequency], labels=labels, offset=offsets[frequency])[Split.train]
+            for frequency in frequencies
+        }
+    data = MixedFrequencyData(split_views)
+    expected_means = _grud_reference_means(
+        pl.concat(
+            [view[Segment.features] for view in split_views[Split.train].values()],
+            how="vertical_relaxed",
+        ),
+        GRUD_VARS,
+    )
+
+    gin.bind_parameter("GRUDPredictionPolarsDataset.vars", GRUD_VARS)
+    gin.bind_parameter("GRUDPredictionPolarsDataset.time_unit", "hours")
+    gin.bind_parameter("GRUDNet.hidden_dim", 3)
+    gin.bind_parameter("GRUDNet.layer_dim", 1)
+    gin.bind_parameter("GRUDNet.num_classes", 2)
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    log_dir = tmp_path / "grud"
+    log_dir.mkdir()
+    score = train_common(
+        data,
+        log_dir=log_dir,
+        model=GRUDNet,
+        mode=RunMode.classification,
+        epochs=2,
+        patience=2,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        ram_cache=False,
+        persistent_workers=False,
+        precision=32,
+        mixed_seed=37,
+    )
+
+    checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
+    assert np.isfinite(score)
+    assert np.allclose(checkpoint["state_dict"]["reference_means"].numpy(), expected_means)

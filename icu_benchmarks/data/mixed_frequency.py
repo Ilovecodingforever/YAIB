@@ -82,6 +82,26 @@ class MixedFrequencyDataset(Dataset):
         self._epoch = epoch
 
     def _pad(self, data: Tensor, labels: Tensor, mask: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        if isinstance(data, (list, tuple)):
+            values, observed_mask, elapsed_time, static, sequence_mask = data
+            length_diff = self.maxlen - values.shape[0]
+            if length_diff > 0:
+                values = torch.cat([values, values.new_zeros((length_diff, values.shape[1]))], dim=0)
+                observed_mask = torch.cat(
+                    [observed_mask, observed_mask.new_zeros((length_diff, observed_mask.shape[1]))], dim=0
+                )
+                elapsed_time = torch.cat(
+                    [elapsed_time, elapsed_time.new_zeros((length_diff, elapsed_time.shape[1]))], dim=0
+                )
+                sequence_mask = torch.cat(
+                    [sequence_mask, torch.zeros(length_diff, dtype=sequence_mask.dtype)], dim=0
+                )
+                labels = torch.cat(
+                    [labels, labels.new_full((length_diff, *labels.shape[1:]), -1)], dim=0
+                )
+                mask = torch.cat([mask, torch.zeros(length_diff, dtype=mask.dtype)], dim=0)
+                data = [values, observed_mask, elapsed_time, static, sequence_mask]
+            return data, labels, mask
         length_diff = self.maxlen - data.shape[0]
         if length_diff <= 0:
             return data, labels, mask
