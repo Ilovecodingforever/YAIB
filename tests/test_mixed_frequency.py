@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 import gin
 from pytorch_lightning import Trainer
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from torch.utils.data import DataLoader
 
 from icu_benchmarks.constants import RunMode
@@ -276,15 +277,21 @@ def synthetic_view(lengths: list[int], labels=(0, 1, 0, 1)):
     return {Split.train: {Segment.features: pl.DataFrame(features), Segment.outcome: pl.DataFrame(outcomes)}}
 
 
-def synthetic_grud_view(lengths: list[int], labels=(0, 0, 0, 1), offset=0.0):
+def synthetic_grud_view(
+    lengths: list[int],
+    labels=(0, 0, 0, 1),
+    offset=0.0,
+    time_step=1.0,
+    missing_timesteps=(1,),
+):
     features = []
     for stay_id, length in enumerate(lengths):
         for timestep in range(length):
-            missing = float(timestep == 1 and stay_id % 2 == 0)
+            missing = float(timestep in missing_timesteps and stay_id % 2 == 0)
             features.append(
                 {
                     "stay_id": stay_id,
-                    "time": float(timestep),
+                    "time": float(timestep) * time_step,
                     "x": offset + stay_id * 10.0 + timestep,
                     "MissingIndicator_x": missing,
                     "age": 40.0 + stay_id,
@@ -580,6 +587,24 @@ def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
     data = preprocess(tmp_path)
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
+    from icu_benchmarks.models import train as train_module
+
+    captured = {}
+    original_trainer_factory = train_module.Trainer
+
+    def capture_trainer(*args, **kwargs):
+        trainer = original_trainer_factory(*args, **kwargs)
+        captured["trainer"] = trainer
+        return trainer
+
+    original_test = Trainer.test
+
+    def capture_test(trainer, *args, **kwargs):
+        captured["test_ckpt_path"] = kwargs.get("ckpt_path")
+        return original_test(trainer, *args, **kwargs)
+
+    monkeypatch.setattr(train_module, "Trainer", capture_trainer)
+    monkeypatch.setattr(Trainer, "test", capture_test)
     observed_sampler_epochs = []
     original_iter = MixedFrequencyPairSampler.__iter__
 
@@ -593,7 +618,7 @@ def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
         log_dir=log_dir,
         model=LSTMNet,
         mode=RunMode.classification,
-        epochs=1,
+        epochs=2,
         patience=1,
         batch_size=2,
         cpu=True,
@@ -606,6 +631,31 @@ def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
     assert np.isfinite(result)
     assert (log_dir / "test_metrics.json").exists()
     assert observed_sampler_epochs[0] == 0
+    callbacks = captured["trainer"].callbacks
+    early_stopping = next(callback for callback in callbacks if isinstance(callback, EarlyStopping))
+    checkpoint = next(callback for callback in callbacks if isinstance(callback, ModelCheckpoint))
+    assert early_stopping.monitor == "val/loss"
+    assert checkpoint.monitor == "val/loss"
+    assert checkpoint.mode == "min"
+    assert Path(checkpoint.best_model_path) == log_dir / "model.ckpt"
+    assert checkpoint.best_model_score is not None
+    assert captured["test_ckpt_path"] == "best"
+    saved_checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
+    saved_callback_states = saved_checkpoint["callbacks"].values()
+    saved_model_checkpoint_state = next(
+        state
+        for state in saved_callback_states
+        if state.get("monitor") == "val/loss" and state.get("best_model_score") is not None
+    )
+    assert saved_model_checkpoint_state["best_model_path"] == str(log_dir / "model.ckpt")
+    assert float(saved_model_checkpoint_state["best_model_score"]) == pytest.approx(
+        float(checkpoint.best_model_score)
+    )
+    assert any(
+        state.get("monitor") == "val/loss"
+        and state.get("best_model_score") is not None
+        for state in saved_callback_states
+    )
 
 
 def test_source_mixed_config_requires_target_frequency_directories(tmp_path):
@@ -907,6 +957,7 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
     labels = (0, 0, 0, 1)
     lengths = {"1h": [2, 2, 2, 2], "5min": [4, 3, 4, 3], "15min": [3, 3, 3, 3]}
     offsets = {"1h": 0.0, "5min": 100.0}
+    time_steps = {"1h": 1.0, "5min": 1.0 / 12.0, "15min": 1.0 / 4.0}
 
     def make_data(validation_offset, test_offset):
         split_views = {}
@@ -920,6 +971,8 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
                         offsets.get(frequency, 200.0)
                         + (0.0 if split == Split.train else validation_offset if split == Split.val else test_offset)
                     ),
+                    time_step=time_steps[frequency],
+                    missing_timesteps=(1, 2),
                 )[Split.train]
                 for frequency in frequencies
             }
@@ -944,6 +997,7 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
 
     records = []
     observed_means = []
+    input_offsets = {"train": 0.0, "val": 300.0, "test": 600.0}
     original_step_fn = DLPredictionWrapper.step_fn
     original_init = GRUDPredictionPolarsDataset.__init__
 
@@ -952,10 +1006,10 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
             step_prefix == "val" and model.trainer.sanity_checking
         ):
             inputs, labels_tensor, mask = element
-            values, static, sequence_mask = inputs[0], inputs[3], inputs[4]
+            values, observed, elapsed, static, sequence_mask = inputs
             for row in range(values.shape[0]):
                 first_value = float(values[row, 0, 0].item())
-                offset = {"train": 0.0, "val": 300.0, "test": 600.0}[step_prefix]
+                offset = input_offsets[step_prefix]
                 relative = int(round(first_value - offset))
                 patient = int(round(float(static[row, 0].item()) - 40.0))
                 frequency = 1 if relative - patient * 10 < 100 else 5 if relative - patient * 10 < 200 else 15
@@ -970,6 +1024,8 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
                         "label_count": int(mask[row].sum().item()),
                         "masked_labels": labels_tensor[row, mask[row]].tolist(),
                         "sequence_positions": torch.where(sequence_mask[row])[0].tolist(),
+                        "elapsed": elapsed[row, :, 0].tolist(),
+                        "observed": observed[row, :, 0].tolist(),
                         "batch_size": int(values.shape[0]),
                     }
                 )
@@ -982,13 +1038,14 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
     monkeypatch.setattr(DLPredictionWrapper, "step_fn", record_model_input)
     monkeypatch.setattr(GRUDPredictionPolarsDataset, "__init__", record_init)
 
-    def run_once(log_dir):
+    def run_once(log_dir, validation_offset, test_offset):
         torch.manual_seed(101)
         records.clear()
         observed_means.clear()
+        input_offsets.update(val=validation_offset, test=test_offset)
         log_dir.mkdir(parents=True)
         result = train_common(
-            make_data(validation_offset=300.0, test_offset=600.0),
+            make_data(validation_offset=validation_offset, test_offset=test_offset),
             log_dir=log_dir,
             model=GRUDNet,
             mode=RunMode.classification,
@@ -1005,14 +1062,38 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
         checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
         return result, list(records), list(observed_means), checkpoint
 
-    first_result, first_records, first_means, first_checkpoint = run_once(tmp_path / "grud_1")
-    second_result, second_records, second_means, _ = run_once(tmp_path / "grud_2")
+    first_result, first_records, first_means, first_checkpoint = run_once(
+        tmp_path / "grud_1", validation_offset=300.0, test_offset=600.0
+    )
+    second_result, second_records, second_means, second_checkpoint = run_once(
+        tmp_path / "grud_2", validation_offset=3000.0, test_offset=6000.0
+    )
 
-    assert np.isfinite(first_result) and second_result == pytest.approx(first_result)
-    assert first_records == second_records
+    assert np.isfinite(first_result) and np.isfinite(second_result)
     assert len(first_means) == len(second_means) == 5
     assert all(mean is not None and np.allclose(mean, expected_means) for mean in first_means + second_means)
     assert np.allclose(first_checkpoint["state_dict"]["reference_means"].numpy(), expected_means)
+    assert np.allclose(second_checkpoint["state_dict"]["reference_means"].numpy(), expected_means)
+
+    def assert_physical_elapsed(record):
+        valid_length = len(record["sequence_positions"])
+        step = time_steps[{1: "1h", 5: "5min", 15: "15min"}[record["frequency"]]]
+        expected_elapsed = []
+        last_observation = 0.0
+        for index, observed in enumerate(record["observed"][:valid_length]):
+            timestamp = index * step
+            expected_elapsed.append(timestamp - last_observation)
+            if observed > 0.5:
+                last_observation = timestamp
+        assert record["elapsed"][:valid_length] == pytest.approx(
+            expected_elapsed
+        )
+        assert record["elapsed"][valid_length:] == pytest.approx([0.0] * (len(record["elapsed"]) - valid_length))
+        assert record["observed"][valid_length:] == [0.0] * (len(record["observed"]) - valid_length)
+        if record["patient"] == 0:
+            assert record["observed"][:valid_length] == [
+                0.0 if index in (1, 2) else 1.0 for index in range(valid_length)
+            ]
 
     for epoch in (0, 1):
         train_records = [r for r in first_records if r["split"] == "train" and r["epoch"] == epoch]
@@ -1024,6 +1105,8 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
         assert all(r["label_count"] == 1 for r in train_records)
         assert all(r["sequence_positions"] == [0, 1] for r in train_records if r["frequency"] == 1)
         assert all(r["sequence_positions"][:2] == [0, 1] for r in train_records if r["frequency"] == 5)
+        for record in train_records:
+            assert_physical_elapsed(record)
 
         validation_records = [r for r in first_records if r["split"] == "val" and r["epoch"] == epoch]
         assert [(r["patient"], r["frequency"]) for r in validation_records] == [
@@ -1031,6 +1114,8 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
         ]
         assert sorted(r["batch_size"] for r in validation_records) == [2, 2, 3, 3, 3, 3, 3, 3]
         assert all(r["label_count"] == 1 for r in validation_records)
+        for record in validation_records:
+            assert_physical_elapsed(record)
 
     test_records = [r for r in first_records if r["split"] == "test"]
     assert len(test_records) == len(labels)
@@ -1038,3 +1123,13 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
     assert {r["frequency"] for r in test_records} == {15}
     assert {r["batch_size"] for r in test_records} == {len(labels)}
     assert all(r["shape"] == (3, 1) and r["label_positions"] == [2] for r in test_records)
+    for record in test_records:
+        assert_physical_elapsed(record)
+
+    patient_zero_validation = {
+        record["frequency"]: record
+        for record in first_records
+        if record["split"] == "val" and record["epoch"] == 0 and record["patient"] == 0
+    }
+    assert patient_zero_validation[1]["elapsed"][:2] == pytest.approx([0.0, 1.0])
+    assert patient_zero_validation[5]["elapsed"][:4] == pytest.approx([0.0, 1.0 / 12.0, 2.0 / 12.0, 3.0 / 12.0])

@@ -317,9 +317,16 @@ def test_grud_output_shape_and_padding_state_are_stable():
     model.eval()
     with torch.no_grad():
         output = model([value.unsqueeze(0) for value in second_inputs])
+        valid_length = int(second_inputs[4].sum().item())
+        unpadded_inputs = [value[:valid_length].unsqueeze(0) for value in second_inputs[:3]] + [
+            second_inputs[3].unsqueeze(0),
+            second_inputs[4][:valid_length].unsqueeze(0),
+        ]
+        unpadded_output = model(unpadded_inputs)
     assert output.shape == (1, 3, 2)
     assert hasattr(model, "logit")
     assert torch.allclose(output[:, 2], output[:, 1])
+    assert torch.allclose(output[:, :valid_length], unpadded_output, atol=1e-6)
 
 
 def test_grud_checkpoint_persists_reference_means():
