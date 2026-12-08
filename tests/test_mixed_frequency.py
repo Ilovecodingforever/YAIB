@@ -493,7 +493,8 @@ def test_lightning_val_loss_is_equal_patient_frequency_weighted(tmp_path):
 
 
 def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
-    labels = (0, 0, 0, 1)
+    torch.manual_seed(13)
+    labels = (0, 0, 1, 0)
     dataset = MixedFrequencyDataset(
         {
             "1h": PredictionPolarsDataset(
@@ -510,6 +511,10 @@ def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
         sampler=MixedFrequencyValidationSampler(dataset),
         drop_last=False,
     )
+    assert any(
+        len(set(labels_tensor[mask].tolist())) == 2
+        for _, labels_tensor, mask in loader
+    )
     weights = torch.tensor(dataset.get_balance(), dtype=torch.float32)
     assert weights.tolist() == pytest.approx([2.0 / 3.0, 2.0])
     model = LSTMNet(
@@ -523,6 +528,7 @@ def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
     )
     model.set_weight("balanced", dataset)
     expected_total = 0.0
+    unweighted_total = 0.0
     expected_predictions = []
     expected_targets = []
     model.eval()
@@ -532,9 +538,12 @@ def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
             prediction = output[mask]
             target = labels_tensor[mask].long()
             expected_total += F.cross_entropy(prediction, target, weight=weights).item() * values.shape[0]
+            unweighted_total += F.cross_entropy(prediction, target).item() * values.shape[0]
             expected_predictions.extend(torch.softmax(prediction, dim=-1)[:, 1].tolist())
             expected_targets.extend(target.tolist())
     expected = expected_total / len(dataset) / len(dataset.frequencies)
+    unweighted = unweighted_total / len(dataset) / len(dataset.frequencies)
+    assert expected != pytest.approx(unweighted)
 
     trainer = Trainer(
         logger=False,
@@ -547,8 +556,18 @@ def test_lightning_val_loss_uses_batched_weighted_cross_entropy():
     observed = float(trainer.callback_metrics["val/loss"])
     assert observed == pytest.approx(expected, rel=1e-6, abs=1e-6)
     assert len(expected_predictions) == len(expected_targets) == 8
-    assert torch.isfinite(trainer.callback_metrics["val/AUC"])
-    assert torch.isfinite(trainer.callback_metrics["val/PR"])
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+
+    assert float(trainer.callback_metrics["val/AUC"]) == pytest.approx(
+        roc_auc_score(expected_targets, expected_predictions), rel=1e-6, abs=1e-6
+    )
+    assert float(trainer.callback_metrics["val/PR"]) == pytest.approx(
+        average_precision_score(expected_targets, expected_predictions), rel=1e-6, abs=1e-6
+    )
+    assert EarlyStopping(monitor="val/loss").monitor == ModelCheckpoint(
+        monitor="val/loss"
+    ).monitor == "val/loss"
 
 
 def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
@@ -884,21 +903,32 @@ def test_train_common_consumes_expected_mixed_frequency_representations(tmp_path
     assert all(record["label_positions"] == [2] and record["label_count"] == 1 for record in test_records)
 
 
-def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_path):
+def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_path, monkeypatch):
     labels = (0, 0, 0, 1)
     lengths = {"1h": [2, 2, 2, 2], "5min": [4, 3, 4, 3], "15min": [3, 3, 3, 3]}
-    offsets = {"1h": 0.0, "5min": 100.0, "15min": 1000.0}
-    split_views = {}
-    for split in (Split.train, Split.val, Split.test):
-        frequencies = ("1h", "5min") if split != Split.test else ("15min",)
-        split_views[split] = {
-            frequency: synthetic_grud_view(lengths[frequency], labels=labels, offset=offsets[frequency])[Split.train]
-            for frequency in frequencies
-        }
-    data = MixedFrequencyData(split_views)
+    offsets = {"1h": 0.0, "5min": 100.0}
+
+    def make_data(validation_offset, test_offset):
+        split_views = {}
+        for split in (Split.train, Split.val, Split.test):
+            frequencies = ("1h", "5min") if split != Split.test else ("15min",)
+            split_views[split] = {
+                frequency: synthetic_grud_view(
+                    lengths[frequency],
+                    labels=labels,
+                    offset=(
+                        offsets.get(frequency, 200.0)
+                        + (0.0 if split == Split.train else validation_offset if split == Split.val else test_offset)
+                    ),
+                )[Split.train]
+                for frequency in frequencies
+            }
+        return MixedFrequencyData(split_views)
+
+    train_data = make_data(validation_offset=300.0, test_offset=600.0)
     expected_means = _grud_reference_means(
         pl.concat(
-            [view[Segment.features] for view in split_views[Split.train].values()],
+            [view[Segment.features] for view in train_data.train.values()],
             how="vertical_relaxed",
         ),
         GRUD_VARS,
@@ -910,24 +940,101 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
     gin.bind_parameter("GRUDNet.layer_dim", 1)
     gin.bind_parameter("GRUDNet.num_classes", 2)
     gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
-    log_dir = tmp_path / "grud"
-    log_dir.mkdir()
-    score = train_common(
-        data,
-        log_dir=log_dir,
-        model=GRUDNet,
-        mode=RunMode.classification,
-        epochs=2,
-        patience=2,
-        batch_size=2,
-        cpu=True,
-        num_workers=0,
-        ram_cache=False,
-        persistent_workers=False,
-        precision=32,
-        mixed_seed=37,
-    )
+    from icu_benchmarks.models.wrappers import DLPredictionWrapper
 
-    checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
-    assert np.isfinite(score)
-    assert np.allclose(checkpoint["state_dict"]["reference_means"].numpy(), expected_means)
+    records = []
+    observed_means = []
+    original_step_fn = DLPredictionWrapper.step_fn
+    original_init = GRUDPredictionPolarsDataset.__init__
+
+    def record_model_input(model, element, step_prefix=""):
+        if step_prefix in ("train", "val", "test") and not (
+            step_prefix == "val" and model.trainer.sanity_checking
+        ):
+            inputs, labels_tensor, mask = element
+            values, static, sequence_mask = inputs[0], inputs[3], inputs[4]
+            for row in range(values.shape[0]):
+                first_value = float(values[row, 0, 0].item())
+                offset = {"train": 0.0, "val": 300.0, "test": 600.0}[step_prefix]
+                relative = int(round(first_value - offset))
+                patient = int(round(float(static[row, 0].item()) - 40.0))
+                frequency = 1 if relative - patient * 10 < 100 else 5 if relative - patient * 10 < 200 else 15
+                records.append(
+                    {
+                        "split": step_prefix,
+                        "epoch": int(model.current_epoch),
+                        "patient": patient,
+                        "frequency": frequency,
+                        "shape": tuple(values[row].shape),
+                        "label_positions": torch.where(mask[row])[0].tolist(),
+                        "label_count": int(mask[row].sum().item()),
+                        "masked_labels": labels_tensor[row, mask[row]].tolist(),
+                        "sequence_positions": torch.where(sequence_mask[row])[0].tolist(),
+                        "batch_size": int(values.shape[0]),
+                    }
+                )
+        return original_step_fn(model, element, step_prefix)
+
+    def record_init(dataset, *args, **kwargs):
+        observed_means.append(kwargs.get("reference_means"))
+        return original_init(dataset, *args, **kwargs)
+
+    monkeypatch.setattr(DLPredictionWrapper, "step_fn", record_model_input)
+    monkeypatch.setattr(GRUDPredictionPolarsDataset, "__init__", record_init)
+
+    def run_once(log_dir):
+        torch.manual_seed(101)
+        records.clear()
+        observed_means.clear()
+        log_dir.mkdir(parents=True)
+        result = train_common(
+            make_data(validation_offset=300.0, test_offset=600.0),
+            log_dir=log_dir,
+            model=GRUDNet,
+            mode=RunMode.classification,
+            epochs=2,
+            patience=2,
+            batch_size=3,
+            cpu=True,
+            num_workers=0,
+            ram_cache=False,
+            persistent_workers=False,
+            precision=32,
+            mixed_seed=37,
+        )
+        checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
+        return result, list(records), list(observed_means), checkpoint
+
+    first_result, first_records, first_means, first_checkpoint = run_once(tmp_path / "grud_1")
+    second_result, second_records, second_means, _ = run_once(tmp_path / "grud_2")
+
+    assert np.isfinite(first_result) and second_result == pytest.approx(first_result)
+    assert first_records == second_records
+    assert len(first_means) == len(second_means) == 5
+    assert all(mean is not None and np.allclose(mean, expected_means) for mean in first_means + second_means)
+    assert np.allclose(first_checkpoint["state_dict"]["reference_means"].numpy(), expected_means)
+
+    for epoch in (0, 1):
+        train_records = [r for r in first_records if r["split"] == "train" and r["epoch"] == epoch]
+        assert len(train_records) == len(labels)
+        assert sorted(r["patient"] for r in train_records) == list(range(len(labels)))
+        assert len({(r["patient"], r["frequency"]) for r in train_records}) == len(labels)
+        assert {r["frequency"] for r in train_records} <= {1, 5}
+        assert sorted(r["batch_size"] for r in train_records) == [1, 3, 3, 3]
+        assert all(r["label_count"] == 1 for r in train_records)
+        assert all(r["sequence_positions"] == [0, 1] for r in train_records if r["frequency"] == 1)
+        assert all(r["sequence_positions"][:2] == [0, 1] for r in train_records if r["frequency"] == 5)
+
+        validation_records = [r for r in first_records if r["split"] == "val" and r["epoch"] == epoch]
+        assert [(r["patient"], r["frequency"]) for r in validation_records] == [
+            (patient, frequency) for patient in range(len(labels)) for frequency in (1, 5)
+        ]
+        assert sorted(r["batch_size"] for r in validation_records) == [2, 2, 3, 3, 3, 3, 3, 3]
+        assert all(r["label_count"] == 1 for r in validation_records)
+
+    test_records = [r for r in first_records if r["split"] == "test"]
+    assert len(test_records) == len(labels)
+    assert sorted(r["patient"] for r in test_records) == list(range(len(labels)))
+    assert {r["frequency"] for r in test_records} == {15}
+    assert {r["batch_size"] for r in test_records} == {len(labels)}
+    assert all(r["shape"] == (3, 1) and r["label_positions"] == [2] for r in test_records)

@@ -38,6 +38,7 @@ from icu_benchmarks.data.mixed_frequency import (
 )
 from icu_benchmarks.models import DLModel, MLModelClassifier, MLModelRegression
 from icu_benchmarks.models.utils import JSONMetricsLogger, ensure_tuning_metadata, save_config_file
+from icu_benchmarks.paired_inference import resolve_gin_value
 from icu_benchmarks.profiling import RuntimeProfiler
 
 cpu_core_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -48,6 +49,21 @@ def assure_minimum_length(dataset: Dataset) -> Dataset:
     if len(dataset) < 2:
         return ConcatDataset([dataset, dataset])
     return dataset
+
+
+def _configured_dataset_vars(dataset_class: type) -> dict:
+    """Read the vars binding without constructing a dataset just to inspect it."""
+    selectors = [f"{dataset_class.__name__}.vars"]
+    if issubclass(dataset_class, (GRUDPredictionPolarsDataset, PredictionPolarsDataset)):
+        selectors.extend(("CommonPolarsDataset.vars", "PredictionPolarsDataset.vars"))
+    else:
+        selectors.extend(("CommonPandasDataset.vars", "PredictionPandasDataset.vars"))
+    for selector in selectors:
+        try:
+            return resolve_gin_value(gin.query_parameter(selector))
+        except (KeyError, ValueError):
+            continue
+    raise ValueError(f"No Gin vars binding found for {dataset_class.__name__}.")
 
 
 @gin.configurable("train_common")
@@ -143,35 +159,29 @@ def train_common(
     train_sampler = None
     val_sampler = None
     if mixed_frequency:
-        train_views = {
-            frequency: dataset_class(
-                {DataSplit.train: view}, split=DataSplit.train, ram_cache=ram_cache, name=frequency
-            )
-            for frequency, view in data.train.items()
-        }
         reference_means = None
+        dataset_kwargs = {}
         if issubclass(dataset_class, (GRUDPredictionPandasDataset, GRUDPredictionPolarsDataset)):
-            reference_dataset = next(iter(train_views.values()))
-            train_features = list(view[DataSegment.features] for view in data.train.values())
+            variables = _configured_dataset_vars(dataset_class)
+            train_features = [view[DataSegment.features] for view in data.train.values()]
             if hasattr(train_features[0], "select"):
-                import polars as pl
-
                 combined_features = pl.concat(train_features, how="vertical_relaxed")
             else:
                 import pandas as pd
 
                 combined_features = pd.concat(train_features, ignore_index=True)
-            reference_means = _grud_reference_means(combined_features, reference_dataset.vars)
-            train_views = {
-                frequency: dataset_class(
-                    {DataSplit.train: view},
-                    split=DataSplit.train,
-                    ram_cache=ram_cache,
-                    name=frequency,
-                    reference_means=reference_means,
-                )
-                for frequency, view in data.train.items()
-            }
+            reference_means = _grud_reference_means(combined_features, variables)
+            dataset_kwargs = {"reference_means": reference_means}
+        train_views = {
+            frequency: dataset_class(
+                {DataSplit.train: view},
+                split=DataSplit.train,
+                ram_cache=ram_cache,
+                name=frequency,
+                **dataset_kwargs,
+            )
+            for frequency, view in data.train.items()
+        }
         val_views = {
             frequency: dataset_class(
                 {DataSplit.val: view},
