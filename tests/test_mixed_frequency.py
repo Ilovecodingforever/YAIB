@@ -21,7 +21,6 @@ from icu_benchmarks.data.constants import DataSegment as Segment, DataSplit as S
 from icu_benchmarks.data.loader import (
     GRUDPredictionPolarsDataset,
     PredictionPolarsDataset,
-    _grud_reference_means,
 )
 from icu_benchmarks.data.mixed_frequency import (
     MixedFrequencyData,
@@ -658,6 +657,99 @@ def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
     )
 
 
+def test_train_common_restores_an_earlier_best_checkpoint(tmp_path, monkeypatch):
+    gin.clear_config()
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("CommonPolarsDataset.vars", VARS)
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+    data = preprocess(tmp_path)
+    log_dir = tmp_path / "best_checkpoint"
+    log_dir.mkdir()
+    from icu_benchmarks.models import train as train_module
+    from icu_benchmarks.models.wrappers import DLPredictionWrapper
+
+    original_step_fn = DLPredictionWrapper.step_fn
+    original_trainer_factory = train_module.Trainer
+    original_fit = Trainer.fit
+    original_test = Trainer.test
+    captured = {}
+
+    def controlled_step(model, element, step_prefix=""):
+        if step_prefix == "val" and not model.trainer.sanity_checking:
+            loss = torch.tensor(0.1 if model.current_epoch == 0 else 1.0, device=model.device)
+            model.log("val/loss", loss, on_step=False, on_epoch=True, sync_dist=True)
+            return loss
+        if step_prefix == "test":
+            loss = model.rnn.weight_ih_l0.flatten()[0].square()
+            model.log("test/loss", loss, on_step=False, on_epoch=True, sync_dist=True)
+            return loss
+        return original_step_fn(model, element, step_prefix)
+
+    def capture_trainer(*args, **kwargs):
+        trainer = original_trainer_factory(*args, **kwargs)
+        captured["trainer"] = trainer
+        return trainer
+
+    def capture_fit(trainer, *args, **kwargs):
+        result = original_fit(trainer, *args, **kwargs)
+        captured["final_epoch"] = trainer.current_epoch
+        captured["final_state"] = {
+            name: value.detach().clone() for name, value in trainer.lightning_module.state_dict().items()
+        }
+        return result
+
+    def capture_test(trainer, *args, **kwargs):
+        captured["test_dataloader"] = kwargs.get("dataloaders", args[0] if args else None)
+        result = original_test(trainer, *args, **kwargs)
+        if kwargs.get("ckpt_path") == "best":
+            captured["best_test_result"] = result
+            captured["best_test_weight"] = trainer.lightning_module.rnn.weight_ih_l0.flatten()[0].detach().clone()
+        return result
+
+    monkeypatch.setattr(DLPredictionWrapper, "step_fn", controlled_step)
+    monkeypatch.setattr(train_module, "Trainer", capture_trainer)
+    monkeypatch.setattr(Trainer, "fit", capture_fit)
+    monkeypatch.setattr(Trainer, "test", capture_test)
+
+    result = train_common(
+        data,
+        log_dir=log_dir,
+        model=LSTMNet,
+        mode=RunMode.classification,
+        epochs=2,
+        patience=3,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        ram_cache=False,
+        persistent_workers=False,
+        precision=32,
+        mixed_seed=19,
+    )
+
+    best_checkpoint = torch.load(log_dir / "model.ckpt", map_location="cpu", weights_only=False)
+    best_weight = best_checkpoint["state_dict"]["rnn.weight_ih_l0"].flatten()[0]
+    final_weight = captured["final_state"]["rnn.weight_ih_l0"].flatten()[0]
+    assert best_checkpoint["epoch"] == 0
+    assert captured["final_epoch"] == 2
+    assert not torch.equal(best_weight, final_weight)
+    assert captured["best_test_weight"] == best_weight
+    assert captured["best_test_result"][0]["test/loss"] == pytest.approx(float(result))
+    assert captured["test_dataloader"] is not None
+
+    captured["trainer"].lightning_module.load_state_dict(captured["final_state"])
+    final_test = original_test(
+        captured["trainer"],
+        model=captured["trainer"].lightning_module,
+        dataloaders=captured["test_dataloader"],
+        ckpt_path=None,
+        verbose=False,
+    )
+    assert final_test[0]["test/loss"] != pytest.approx(captured["best_test_result"][0]["test/loss"])
+
+
 def test_source_mixed_config_requires_target_frequency_directories(tmp_path):
     gin.bind_parameter(
         "execute_repeated_cv.frequency_data_dirs",
@@ -978,14 +1070,23 @@ def test_mixed_grud_train_common_uses_shared_means_and_batched_evaluation(tmp_pa
             }
         return MixedFrequencyData(split_views)
 
-    train_data = make_data(validation_offset=300.0, test_offset=600.0)
-    expected_means = _grud_reference_means(
-        pl.concat(
-            [view[Segment.features] for view in train_data.train.values()],
-            how="vertical_relaxed",
-        ),
-        GRUD_VARS,
+    one_hour_observed = [
+        offsets["1h"] + patient * 10.0 + timestep
+        for patient, length in enumerate(lengths["1h"])
+        for timestep in range(length)
+        if not (patient % 2 == 0 and timestep in (1, 2))
+    ]
+    five_min_observed = [
+        offsets["5min"] + patient * 10.0 + timestep
+        for patient, length in enumerate(lengths["5min"])
+        for timestep in range(length)
+        if not (patient % 2 == 0 and timestep in (1, 2))
+    ]
+    expected_means = np.array(
+        [sum(one_hour_observed + five_min_observed) / len(one_hour_observed + five_min_observed)],
+        dtype=np.float32,
     )
+    assert expected_means.tolist() == pytest.approx([79.625])
 
     gin.bind_parameter("GRUDPredictionPolarsDataset.vars", GRUD_VARS)
     gin.bind_parameter("GRUDPredictionPolarsDataset.time_unit", "hours")
