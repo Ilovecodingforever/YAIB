@@ -28,10 +28,21 @@ class _GRUDCell(nn.Module):
         self.mask_projection = nn.Linear(input_dim, 3 * hidden_dim, bias=False)
         self.candidate_hidden_projection = nn.Linear(hidden_dim, hidden_dim, bias=False)
         # Positive initialization keeps exp(-ReLU(.)) differentiable at startup.
-        self.input_decay_weight = nn.Parameter(torch.full((input_dim,), 0.1))
-        self.input_decay_bias = nn.Parameter(torch.full((input_dim,), 0.1))
-        self.hidden_decay_weight = nn.Parameter(torch.full((input_dim, hidden_dim), 0.1))
-        self.hidden_decay_bias = nn.Parameter(torch.full((hidden_dim,), 0.1))
+        self.input_decay_weight = nn.Parameter(torch.empty(input_dim))
+        self.input_decay_bias = nn.Parameter(torch.empty(input_dim))
+        self.hidden_decay_weight = nn.Parameter(torch.empty(input_dim, hidden_dim))
+        self.hidden_decay_bias = nn.Parameter(torch.empty(hidden_dim))
+
+        bound = hidden_dim ** -0.5
+
+        with torch.random.fork_rng(devices=[]):
+            for param in (
+                self.input_decay_weight,
+                self.input_decay_bias,
+                self.hidden_decay_weight,
+                self.hidden_decay_bias,
+            ):
+                nn.init.uniform_(param, -bound, bound)
 
     def forward(
         self,
@@ -119,7 +130,17 @@ class GRUDNet(DLPredictionWrapper):
         self.static_dim = static_dim
         self.grud = _GRUDCell(dynamic_dim, hidden_dim)
         # ponytail: only the first layer consumes missingness; later layers are ordinary GRUs.
-        self.rnn_layers = nn.ModuleList(nn.GRUCell(hidden_dim, hidden_dim) for _ in range(max(layer_dim - 1, 0)))
+
+        self.rnn_layers = nn.ModuleList(
+            nn.GRU(
+                input_size=hidden_dim,
+                hidden_size=hidden_dim,
+                num_layers=1,
+                batch_first=True,
+            )
+            for _ in range(max(layer_dim - 1, 0))
+        )
+
         self.static_encoder = (
             nn.Sequential(nn.Linear(static_dim, static_dim), nn.ReLU()) if static_dim else nn.Identity()
         )
@@ -140,16 +161,30 @@ class GRUDNet(DLPredictionWrapper):
         sequence_mask = sequence_mask.bool()
         hidden = self.init_hidden(values)
         output = self.grud(values, observed_mask, elapsed_time, hidden, self.reference_means, sequence_mask)
+
+        lengths = sequence_mask.long().sum(dim=1)
         for layer in self.rnn_layers:
-            layer_output = []
-            layer_hidden = self.init_hidden(values)
-            for timestep in range(output.shape[1]):
-                candidate = layer(output[:, timestep], layer_hidden)
-                valid = sequence_mask[:, timestep].unsqueeze(-1)
-                layer_hidden = torch.where(valid, candidate, layer_hidden)
-                layer_output.append(layer_hidden)
-            output = torch.stack(layer_output, dim=1)
+            packed = nn.utils.rnn.pack_padded_sequence(
+                output,
+                lengths.cpu(),
+                batch_first=True,
+                enforce_sorted=False,
+            )
+            packed_output, final_hidden = layer(packed)
+            output, _ = nn.utils.rnn.pad_packed_sequence(
+                packed_output,
+                batch_first=True,
+                total_length=values.shape[1],
+            )
+            # Preserve the old GRUCell behavior:
+            # padded timesteps retain the last valid hidden state.
+            output = torch.where(
+                sequence_mask.unsqueeze(-1),
+                output,
+                final_hidden[-1].unsqueeze(1).expand_as(output),
+            )
             output = self.dropout(output)
+
 
         if static.shape[-1]:
             static_context = self.static_encoder(static).unsqueeze(1).expand(-1, output.shape[1], -1)
