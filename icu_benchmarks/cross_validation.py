@@ -51,6 +51,10 @@ def execute_repeated_cv(
     wandb: bool = False,
     complete_train: bool = False,
     paired_fold_eval: bool = False,
+    train_frequency_dirs: Optional[dict[str, Path]] = None,
+    test_frequency: Optional[str] = None,
+    test_frequency_dir: Optional[Path] = None,
+    # Legacy Gin binding retained so previously saved runs can still be loaded.
     frequency_data_dirs: Optional[dict[str, Path]] = None,
     profile: bool = False,
     profile_interval_seconds: float = 0.1,
@@ -100,10 +104,35 @@ def execute_repeated_cv(
     if not paired_fold_eval and not cv_folds_to_train:
         cv_folds_to_train = cv_folds
     source_transform = TargetTransform.load(source_dir) if load_weights and mode == RunMode.regression else None
-    if frequency_data_dirs is not None and (complete_train or generate_cache or load_cache):
+    if train_frequency_dirs is None and frequency_data_dirs is not None:
+        if set(frequency_data_dirs) != {"1h", "5min", "15min"}:
+            raise ValueError("Legacy mixed-frequency configuration must contain 1h, 5min, and 15min directories.")
+        train_frequency_dirs = {"1h": frequency_data_dirs["1h"], "5min": frequency_data_dirs["5min"]}
+        test_frequency = "15min"
+        test_frequency_dir = frequency_data_dirs["15min"]
+    mixed_frequency = train_frequency_dirs is not None
+    if mixed_frequency and (test_frequency is None or test_frequency_dir is None):
+        raise ValueError("Mixed-frequency mode requires training frequency directories and one test frequency directory.")
+    if mixed_frequency and test_frequency in train_frequency_dirs:
+        raise ValueError(f"Test frequency {test_frequency!r} is also configured for training.")
+    if train_frequency_dirs is not None and (complete_train or generate_cache or load_cache):
         raise ValueError("Mixed-frequency mode does not support complete training or preprocessing caches yet.")
-    if frequency_data_dirs is not None and _query_gin("preprocess.split_reference_outcomes_path") is not None:
+    if mixed_frequency and _query_gin("preprocess.split_reference_outcomes_path") is not None:
         raise ValueError("Mixed-frequency mode does not support reference-based splitting.")
+    if mixed_frequency:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        (log_dir / "mixed_frequency.json").write_text(
+            json.dumps(
+                {
+                    "train_frequency_dirs": {key: str(value) for key, value in train_frequency_dirs.items()},
+                    "test_frequency": test_frequency,
+                    "test_frequency_dir": str(test_frequency_dir),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
     agg_loss = 0
     seed_everything(seed, reproducible)
     if complete_train:
@@ -134,7 +163,7 @@ def execute_repeated_cv(
                 if fold_profiler is not None:
                     fold_profiler.start()
                 start_time = datetime.now()
-                if frequency_data_dirs is None:
+                if not mixed_frequency:
                     data, target_transform = preprocess_data(
                         data_dir,
                         seed=seed,
@@ -156,7 +185,9 @@ def execute_repeated_cv(
                     if mode != RunMode.classification:
                         raise ValueError("Mixed-frequency mode currently supports classification only.")
                     data = preprocess_mixed_frequency_data(
-                        frequency_data_dirs,
+                        train_frequency_dirs,
+                        test_frequency=test_frequency,
+                        test_frequency_dir=test_frequency_dir,
                         file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
                         preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
                         use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),

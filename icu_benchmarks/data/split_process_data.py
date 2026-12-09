@@ -295,8 +295,10 @@ def preprocess_data(
 
 
 def preprocess_mixed_frequency_data(
-    frequency_data_dirs: dict[str, Path],
+    train_frequency_dirs: Optional[dict[str, Path]] = None,
     *,
+    test_frequency: Optional[str] = None,
+    test_frequency_dir: Optional[Path] = None,
     file_names: dict[str, str],
     preprocessor: type[PolarsClassificationPreprocessor],
     use_static: bool,
@@ -313,14 +315,32 @@ def preprocess_mixed_frequency_data(
     label: Optional[str] = None,
     split_manifest_path: Optional[Path | str] = None,
     include_test_frequency: bool = True,
+    frequency_data_dirs: Optional[dict[str, Path]] = None,
 ) -> MixedFrequencyData:
-    """Preprocess the three frequency views with one shared YAIB recipe."""
-    if set(frequency_data_dirs) != {"1h", "5min", "15min"}:
-        raise ValueError("Mixed-frequency data must contain exactly 1h, 5min, and 15min directories.")
-    if not include_test_frequency:
-        active_frequencies = ("1h", "5min")
-    else:
-        active_frequencies = ("1h", "5min", "15min")
+    """Preprocess arbitrary training-frequency views and one held-out test view."""
+    if train_frequency_dirs is None and frequency_data_dirs is not None:
+        train_frequency_dirs = {"1h": frequency_data_dirs["1h"], "5min": frequency_data_dirs["5min"]}
+        test_frequency = "15min"
+        test_frequency_dir = frequency_data_dirs["15min"]
+    elif train_frequency_dirs is not None and test_frequency is None and test_frequency_dir is None:
+        # Backward-compatible positional form for old synthetic callers and saved experiments.
+        if set(train_frequency_dirs) == {"1h", "5min", "15min"}:
+            test_frequency = "15min"
+            test_frequency_dir = train_frequency_dirs["15min"]
+            train_frequency_dirs = {"1h": train_frequency_dirs["1h"], "5min": train_frequency_dirs["5min"]}
+    if not train_frequency_dirs or len(train_frequency_dirs) < 2:
+        raise ValueError("Mixed-frequency preprocessing requires at least two training frequency directories.")
+    if test_frequency is None or test_frequency_dir is None:
+        raise ValueError("Mixed-frequency preprocessing requires exactly one test frequency and directory.")
+    training_frequencies = tuple(train_frequency_dirs)
+    if test_frequency in training_frequencies:
+        raise ValueError(f"Test frequency {test_frequency!r} is also configured for training.")
+    all_frequencies = training_frequencies + (test_frequency,)
+    if len({Path(path).expanduser().resolve() for path in train_frequency_dirs.values()} | {Path(test_frequency_dir).expanduser().resolve()}) != len(all_frequencies):
+        raise ValueError("Mixed-frequency paths must be distinct.")
+    active_frequencies = all_frequencies if include_test_frequency else training_frequencies
+    frequency_codes = {name: index for index, name in enumerate(active_frequencies)}
+    frequency_count = len(active_frequencies)
 
     vars = copy.deepcopy(vars)
     file_names = dict(file_names)
@@ -341,8 +361,9 @@ def preprocess_mixed_frequency_data(
 
     raw_by_frequency: dict[str, dict[str, pl.DataFrame]] = {}
     outcome_by_frequency: dict[str, pl.DataFrame] = {}
+    frequency_dirs = {**train_frequency_dirs, test_frequency: test_frequency_dir}
     for frequency in active_frequencies:
-        data_dir = Path(frequency_data_dirs[frequency])
+        data_dir = Path(frequency_dirs[frequency])
         data = {segment: pl.read_parquet(data_dir / file_names[segment]) for segment in file_names}
         _validate_mixed_outcome(data[DataSegment.outcome], vars, frequency)
         sanitized = check_sanitize_data(data, vars)
@@ -353,14 +374,17 @@ def preprocess_mixed_frequency_data(
 
     group = vars[VarType.group]
     label_name = vars[VarType.label]
-    canonical_outcomes = outcome_by_frequency["1h"].sort(group).select([group, label_name]).rows()
-    for frequency in active_frequencies[1:]:
+    canonical_frequency = training_frequencies[0]
+    canonical_outcomes = outcome_by_frequency[canonical_frequency].sort(group).select([group, label_name]).rows()
+    for frequency in active_frequencies:
+        if frequency == canonical_frequency:
+            continue
         observed = outcome_by_frequency[frequency].sort(group).select([group, label_name]).rows()
         if observed != canonical_outcomes:
-            raise ValueError(f"Frequency {frequency!r} stay IDs or mortality labels do not match the 1-hour view.")
+            raise ValueError(f"Frequency {frequency!r} stay IDs or labels do not match the {canonical_frequency!r} view.")
 
     canonical_split = make_single_split_polars(
-        raw_by_frequency["1h"],
+        raw_by_frequency[canonical_frequency],
         vars,
         cv_repetitions=cv_repetitions,
         repetition_index=repetition_index,
@@ -372,20 +396,20 @@ def preprocess_mixed_frequency_data(
         runmode=RunMode.classification,
     )
     split_by_frequency = {
-        "1h": canonical_split,
+        canonical_frequency: canonical_split,
         **{
             frequency: _apply_mixed_split(raw_by_frequency[frequency], canonical_split, vars[VarType.group], vars)
             for frequency in active_frequencies
-            if frequency != "1h"
+            if frequency != canonical_frequency
         },
     }
 
     if split_manifest_path is not None:
-        canonical_reference = outcome_by_frequency["1h"].sort(vars[VarType.group]).select(
+        canonical_reference = outcome_by_frequency[canonical_frequency].sort(vars[VarType.group]).select(
             [vars[VarType.group], vars[VarType.label]]
         )
         reference_identity = {
-            "path": str(Path(frequency_data_dirs["1h"]) / file_names[DataSegment.outcome]),
+            "path": str(Path(frequency_dirs[canonical_frequency]) / file_names[DataSegment.outcome]),
             "sha256": hashlib.sha256(
                 json.dumps(canonical_reference.to_dict(as_series=False), sort_keys=True, default=str).encode("utf-8")
             ).hexdigest(),
@@ -415,8 +439,10 @@ def preprocess_mixed_frequency_data(
                         split_by_frequency[frequency][split][segment],
                         frequency,
                         internal_group,
+                        frequency_codes,
+                        frequency_count,
                     )
-                    for frequency in ("1h", "5min")
+                    for frequency in training_frequencies
                 ],
                 how="vertical_relaxed",
             )
@@ -425,9 +451,11 @@ def preprocess_mixed_frequency_data(
         for segment in (DataSegment.dynamic, DataSegment.outcome, DataSegment.static):
             if segment in file_names:
                 combined[DataSplit.test][segment] = _decorate_mixed_frame(
-                    split_by_frequency["15min"][DataSplit.test][segment],
-                    "15min",
+                    split_by_frequency[test_frequency][DataSplit.test][segment],
+                    test_frequency,
                     internal_group,
+                    frequency_codes,
+                    frequency_count,
                 )
     else:
         # The existing preprocessor requires a test partition. Tuning never reads
@@ -441,28 +469,26 @@ def preprocess_mixed_frequency_data(
     processed = preprocessor_instance.apply(combined, internal_vars)
     views: dict[str, dict[str, dict]] = {DataSplit.train: {}, DataSplit.val: {}, DataSplit.test: {}}
     for split in (DataSplit.train, DataSplit.val, DataSplit.test):
-        frequencies_for_output = (
-            ("15min",)
-            if split == DataSplit.test and include_test_frequency
-            else ("1h", "5min")
-        )
+        frequencies_for_output = (test_frequency,) if split == DataSplit.test and include_test_frequency else training_frequencies
         for frequency in frequencies_for_output:
             view = {}
             for segment in (DataSegment.features, DataSegment.outcome):
                 frame = processed[split][segment]
-                code = {"1h": 0, "5min": 1, "15min": 2}[frequency]
+                code = frequency_codes[frequency]
                 if internal_group not in frame.columns:
                     raise ValueError("Mixed preprocessing removed its temporary composite group column.")
                 view[segment] = (
-                    frame.filter(pl.col(internal_group).mod(3) == code)
-                    .with_columns(((pl.col(internal_group) - code) / 3).cast(pl.Int64).alias(internal_group))
+                    frame.filter(pl.col(internal_group).mod(frequency_count) == code)
+                    .with_columns(
+                        ((pl.col(internal_group) - code) / frequency_count).cast(pl.Int64).alias(internal_group)
+                    )
                     .sort([internal_group, *_time_sort_key(frame, vars)])
                 )
             views[split][frequency] = view
 
     if not include_test_frequency:
-        views[DataSplit.test] = {frequency: views[DataSplit.val][frequency] for frequency in ("1h", "5min")}
-    return MixedFrequencyData(views=views, test_frequency="15min")
+        views[DataSplit.test] = {frequency: views[DataSplit.val][frequency] for frequency in training_frequencies}
+    return MixedFrequencyData(views=views, test_frequency=test_frequency)
 
 
 def _validate_mixed_outcome(outcome: pl.DataFrame, vars: dict, frequency: str) -> None:
@@ -503,13 +529,15 @@ def _decorate_mixed_frame(
     frame: pl.DataFrame,
     frequency: str,
     group: str,
+    frequency_codes: dict[str, int],
+    frequency_count: int,
 ) -> pl.DataFrame:
     # ponytail: numeric stay IDs keep the existing preprocessor's group dtype;
     # string-ID support would need a separate collision-safe composite key.
     if not frame.schema[group].is_integer():
         raise TypeError("Mixed-frequency preprocessing requires an integer stay ID column.")
-    code = {"1h": 0, "5min": 1, "15min": 2}[frequency]
-    return frame.with_columns((pl.col(group).cast(pl.Int64) * 3 + code).alias(group))
+    code = frequency_codes[frequency]
+    return frame.with_columns((pl.col(group).cast(pl.Int64) * frequency_count + code).alias(group))
 
 
 def _read_split_reference(

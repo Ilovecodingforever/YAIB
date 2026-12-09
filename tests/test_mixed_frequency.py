@@ -72,8 +72,11 @@ def frequency_dirs(tmp_path: Path) -> dict[str, Path]:
 
 
 def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None, train_size=None):
+    dirs = frequency_dirs(tmp_path)
     return preprocess_mixed_frequency_data(
-        frequency_dirs(tmp_path),
+        {"1h": dirs["1h"], "5min": dirs["5min"]},
+        test_frequency="15min",
+        test_frequency_dir=dirs["15min"],
         file_names=FILES,
         preprocessor=PolarsClassificationPreprocessor,
         use_static=True,
@@ -89,7 +92,7 @@ def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None, tr
     )
 
 
-def test_cli_parses_mixed_frequency_directories(tmp_path):
+def test_cli_parses_mixed_frequency_assignments(tmp_path):
     dirs = frequency_dirs(tmp_path)
     args = parse_args(
         [
@@ -97,16 +100,19 @@ def test_cli_parses_mixed_frequency_directories(tmp_path):
             str(dirs["1h"]),
             "-t",
             "BinaryClassification",
-            "--mixed-frequency-dirs",
+            "--train-frequency-dirs",
             f"1h={dirs['1h']}",
             f"5min={dirs['5min']}",
+            "--test-frequency-dir",
             f"15min={dirs['15min']}",
             "--profile",
             "--profile-interval",
             "0.02",
         ]
     )
-    assert set(args.mixed_frequency_dirs) == {"1h", "5min", "15min"}
+    assert set(args.train_frequency_dirs) == {"1h", "5min"}
+    assert args.test_frequency == "15min"
+    assert args.test_frequency_dir == dirs["15min"].resolve()
     assert args.profile is True and args.profile_interval == 0.02
 
 
@@ -117,17 +123,18 @@ def test_cli_rejects_invalid_mixed_paths_and_unsupported_options(tmp_path):
         str(dirs["1h"]),
         "-t",
         "BinaryClassification",
-        "--mixed-frequency-dirs",
+        "--train-frequency-dirs",
         f"1h={dirs['1h']}",
         f"5min={dirs['5min']}",
+        "--test-frequency-dir",
         f"15min={dirs['15min']}",
     ]
     with pytest.raises(SystemExit):
         parse_args(
             [
-                *valid[:6],
-                f"5min={dirs['1h']}",
-                *valid[7:],
+                "-d", str(dirs["1h"]), "-t", "BinaryClassification",
+                "--train-frequency-dirs", f"1h={dirs['1h']}", f"1h={dirs['5min']}",
+                "--test-frequency-dir", f"15min={dirs['15min']}",
             ]
         )
     with pytest.raises(SystemExit):
@@ -143,9 +150,10 @@ def test_cli_rejects_invalid_mixed_paths_and_unsupported_options(tmp_path):
                 "BinaryClassification",
                 "--split-reference-outcomes-path",
                 str(tmp_path / "reference.parquet"),
-                "--mixed-frequency-dirs",
+                "--train-frequency-dirs",
                 f"1h={dirs['1h']}",
                 f"5min={dirs['5min']}",
+                "--test-frequency-dir",
                 f"15min={dirs['15min']}",
             ]
         )
@@ -156,12 +164,27 @@ def test_cli_rejects_invalid_mixed_paths_and_unsupported_options(tmp_path):
                 str(dirs["1h"]),
                 "-t",
                 "BinaryClassification",
-                "--mixed-frequency-dirs",
+                "--train-frequency-dirs",
                 f"1h={dirs['1h']}",
                 f"5min={tmp_path / 'missing'}",
+                "--test-frequency-dir",
                 f"15min={dirs['15min']}",
             ]
         )
+    with pytest.raises(SystemExit):
+        parse_args([*valid[:-2]])
+    with pytest.raises(SystemExit):
+        parse_args([
+            "-d", str(dirs["1h"]), "-t", "BinaryClassification",
+            "--train-frequency-dirs", f"1h={dirs['1h']}", f"5min={dirs['5min']}",
+            "--test-frequency-dir", f"5min={dirs['15min']}",
+        ])
+    with pytest.raises(SystemExit):
+        parse_args([
+            "-d", str(dirs["1h"]), "-t", "BinaryClassification",
+            "--train-frequency-dirs", f"1h={dirs['1h']}", f"5min={dirs['5min']}",
+            "--test-frequency-dir", "15min=",
+        ])
 
 
 def view_dataset(view, split=Split.train):
@@ -185,6 +208,37 @@ def test_splits_align_and_manifest_is_written(tmp_path):
     assert not ids["1h"][Split.train] & test_ids
     assert not ids["1h"][Split.val] & test_ids
     assert manifest.exists()
+
+
+@pytest.mark.parametrize(
+    ("training", "test_frequency"),
+    [(("1h", "5min"), "15min"), (("1h", "15min"), "5min"), (("5min", "15min"), "1h")],
+)
+def test_frequency_assignment_combinations_preserve_labels_and_splits(tmp_path, training, test_frequency):
+    dirs = frequency_dirs(tmp_path)
+    train_dirs = {frequency: dirs[frequency] for frequency in training}
+    data = preprocess_mixed_frequency_data(
+        train_dirs,
+        test_frequency=test_frequency,
+        test_frequency_dir=dirs[test_frequency],
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=7,
+        cv_repetitions=2,
+        cv_folds=2,
+    )
+    assert tuple(data.train) == training
+    assert tuple(data.val) == training
+    assert tuple(data.test) == (test_frequency,)
+    train_ids = set(view_dataset(data.train[training[0]])._stay_order)
+    validation_ids = set(view_dataset(data.val[training[0]], Split.val)._stay_order)
+    for frequency in training:
+        assert set(view_dataset(data.train[frequency])._stay_order) == train_ids
+        assert set(view_dataset(data.val[frequency], Split.val)._stay_order) == validation_ids
+    test_ids = set(view_dataset(data.test[test_frequency], Split.test)._stay_order)
+    assert train_ids.isdisjoint(test_ids)
 
 
 def test_mismatched_ids_and_labels_are_rejected(tmp_path):
@@ -446,8 +500,11 @@ def test_tuning_path_does_not_read_15min(tmp_path, monkeypatch):
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(split_process_data.pl, "read_parquet", read_without_test)
+    train_dirs = {"1h": dirs["1h"], "5min": dirs["5min"]}
     data = preprocess_mixed_frequency_data(
-        dirs,
+        train_dirs,
+        test_frequency="15min",
+        test_frequency_dir=dirs["15min"],
         file_names=FILES,
         preprocessor=PolarsClassificationPreprocessor,
         use_static=True,
@@ -755,9 +812,9 @@ def test_source_mixed_config_requires_target_frequency_directories(tmp_path):
         "execute_repeated_cv.frequency_data_dirs",
         {"1h": str(tmp_path / "old_1h"), "5min": str(tmp_path / "old_5min"), "15min": str(tmp_path / "old_15min")},
     )
-    args = SimpleNamespace(mixed_frequency_dirs=None)
-    with pytest.raises(ValueError, match="mixed-frequency directories"):
-        run_module._bind_mixed_frequency_dirs(args, source_config_loaded=True)
+    args = SimpleNamespace(train_frequency_dirs=None, test_frequency_dir=None)
+    with pytest.raises(ValueError, match="mixed-frequency assignments"):
+        run_module._bind_mixed_frequency_assignments(args, source_config_loaded=True)
 
 
 def test_source_mixed_config_accepts_explicit_target_directories(tmp_path):
@@ -766,10 +823,19 @@ def test_source_mixed_config_accepts_explicit_target_directories(tmp_path):
         {"1h": str(tmp_path / "old_1h"), "5min": str(tmp_path / "old_5min"), "15min": str(tmp_path / "old_15min")},
     )
     target = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
-    run_module._bind_mixed_frequency_dirs(
-        SimpleNamespace(mixed_frequency_dirs=target), source_config_loaded=True
+    run_module._bind_mixed_frequency_assignments(
+        SimpleNamespace(
+            train_frequency_dirs={"1h": target["1h"], "5min": target["5min"]},
+            test_frequency="15min",
+            test_frequency_dir=target["15min"],
+        ),
+        source_config_loaded=True,
     )
-    assert run_module._configured_mixed_frequency_dirs() == {frequency: str(path) for frequency, path in target.items()}
+    assert run_module._configured_mixed_frequency_assignments() == (
+        {"1h": str(target["1h"]), "5min": str(target["5min"])},
+        "15min",
+        str(target["15min"]),
+    )
 
 
 def test_single_frequency_cv_dispatch_remains_unchanged(tmp_path, monkeypatch):
@@ -833,7 +899,9 @@ def test_default_unscoped_preprocessor_macro_works_in_mixed_cv(tmp_path, monkeyp
         cv_folds_to_train=1,
         mode=RunMode.classification,
         cpu=True,
-        frequency_data_dirs=frequency_dirs,
+        train_frequency_dirs={"1h": frequency_dirs["1h"], "5min": frequency_dirs["5min"]},
+        test_frequency="15min",
+        test_frequency_dir=frequency_dirs["15min"],
     )
 
     assert result == 0.0
@@ -880,7 +948,9 @@ def test_profile_writes_cpu_fold_output_without_changing_results_or_epochs(tmp_p
             cv_folds_to_train=1,
             mode=RunMode.classification,
             cpu=True,
-            frequency_data_dirs=frequency_dirs,
+            train_frequency_dirs={"1h": frequency_dirs["1h"], "5min": frequency_dirs["5min"]},
+            test_frequency="15min",
+            test_frequency_dir=frequency_dirs["15min"],
             profile=profile,
             profile_interval_seconds=0.01,
         )

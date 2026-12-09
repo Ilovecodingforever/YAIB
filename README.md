@@ -175,6 +175,27 @@ uv run icu-benchmarks train \
 
 > For Windows based systems, the next line character (`\`) needs to be replaced by `^` (Command Prompt) or `` ` `` (PowerShell).
 
+### Mixed-frequency prediction
+
+Mixed-frequency runs take two or more training representations and exactly one held-out test representation. The same patient-level split is applied to every representation; tuning uses only the training and validation representations.
+
+```bash
+# 1h + 5min training -> 15min test
+uv run icu-benchmarks train -d /path/to/hirid -n hirid_mixed -t BinaryClassification -tn Mortality24 -m LSTM \
+  --train-frequency-dirs 1h=/path/to/hirid 5min=/path/to/hirid_5min \
+  --test-frequency-dir 15min=/path/to/hirid_15min --tune
+
+# 1h + 15min training -> 5min test
+uv run icu-benchmarks train -d /path/to/hirid -n hirid_mixed -t BinaryClassification -tn Mortality24 -m LSTM \
+  --train-frequency-dirs 1h=/path/to/hirid 15min=/path/to/hirid_15min \
+  --test-frequency-dir 5min=/path/to/hirid_5min --tune
+
+# 5min + 15min training -> 1h test
+uv run icu-benchmarks train -d /path/to/hirid -n hirid_mixed -t BinaryClassification -tn Mortality24 -m LSTM \
+  --train-frequency-dirs 5min=/path/to/hirid_5min 15min=/path/to/hirid_15min \
+  --test-frequency-dir 1h=/path/to/hirid --tune
+```
+
 Alternatively, the easiest method to train all the models in the paper is to run these commands from the repository root:
 
 ```bash

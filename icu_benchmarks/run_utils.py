@@ -173,10 +173,15 @@ def build_parser() -> ArgumentParser:
         help="Target outc.parquet used only to stratify reference-based splits.",
     )
     parser.add_argument(
-        "--mixed-frequency-dirs",
+        "--train-frequency-dirs",
         nargs="+",
         metavar="FREQUENCY=PATH",
-        help="Mixed-frequency directories: 1h=PATH 5min=PATH 15min=PATH.",
+        help="Training frequency directories, for example: 1h=PATH 5min=PATH.",
+    )
+    parser.add_argument(
+        "--test-frequency-dir",
+        metavar="FREQUENCY=PATH",
+        help="Exactly one held-out test frequency directory, for example: 15min=PATH.",
     )
     parser.add_argument(
         "--profile",
@@ -200,8 +205,21 @@ def parse_args(args: Sequence[str]) -> Namespace:
     parsed.eval = parsed.eval or parsed.command == "evaluate"
     if parsed.profile_interval <= 0:
         parser.error("--profile-interval must be positive")
-    if parsed.mixed_frequency_dirs is not None:
-        parsed.mixed_frequency_dirs = _parse_mixed_frequency_dirs(parsed.mixed_frequency_dirs, parser)
+    if parsed.train_frequency_dirs is not None or parsed.test_frequency_dir is not None:
+        if parsed.train_frequency_dirs is None or parsed.test_frequency_dir is None:
+            parser.error("mixed-frequency mode requires both --train-frequency-dirs and --test-frequency-dir")
+        parsed.train_frequency_dirs = _parse_frequency_dirs(
+            parsed.train_frequency_dirs, parser, "--train-frequency-dirs", minimum=2
+        )
+        test_frequency, test_path = _parse_frequency_dir(
+            parsed.test_frequency_dir, parser, "--test-frequency-dir"
+        )
+        if test_frequency in parsed.train_frequency_dirs:
+            parser.error(f"test frequency {test_frequency!r} is also configured as a training frequency")
+        if test_path in parsed.train_frequency_dirs.values():
+            parser.error("training and test frequency paths must be distinct")
+        parsed.test_frequency = test_frequency
+        parsed.test_frequency_dir = test_path
         if parsed.generate_cache or parsed.load_cache:
             parser.error("mixed-frequency mode does not support preprocessing caches yet")
         if parsed.complete_train:
@@ -232,30 +250,38 @@ def parse_args(args: Sequence[str]) -> Namespace:
     return parsed
 
 
-def _parse_mixed_frequency_dirs(values: Sequence[str], parser: ArgumentParser) -> dict[str, Path]:
-    expected = {"1h", "5min", "15min"}
+def _parse_frequency_dirs(
+    values: Sequence[str], parser: ArgumentParser, option_name: str, *, minimum: int = 1
+) -> dict[str, Path]:
     result = {}
     resolved_paths = {}
     for value in values:
-        if "=" not in value:
-            parser.error(f"invalid mixed-frequency directory {value!r}; expected FREQUENCY=PATH")
-        frequency, path = value.split("=", 1)
-        if frequency not in expected:
-            parser.error(f"unknown mixed frequency {frequency!r}; expected 1h, 5min, or 15min")
+        frequency, resolved_path = _parse_frequency_dir(value, parser, option_name)
         if frequency in result:
-            parser.error(f"duplicate mixed frequency {frequency!r}")
-        resolved_path = Path(path).expanduser().resolve()
-        if not resolved_path.is_dir():
-            parser.error(f"mixed-frequency directory does not exist or is not a directory: {resolved_path}")
+            parser.error(f"duplicate frequency {frequency!r} in {option_name}")
         if resolved_path in resolved_paths:
-            parser.error(
-                f"mixed-frequency paths must be distinct: {frequency!r} and {resolved_paths[resolved_path]!r}"
-            )
+            parser.error(f"frequency paths must be distinct: {frequency!r} and {resolved_paths[resolved_path]!r}")
         resolved_paths[resolved_path] = frequency
         result[frequency] = resolved_path
-    if set(result) != expected:
-        parser.error("--mixed-frequency-dirs requires exactly 1h, 5min, and 15min")
+    if len(result) < minimum:
+        parser.error(f"{option_name} requires at least {minimum} distinct frequency directories")
     return result
+
+
+def _parse_frequency_dir(value: str, parser: ArgumentParser, option_name: str) -> tuple[str, Path]:
+    if "=" not in value:
+        parser.error(f"invalid {option_name} value {value!r}; expected FREQUENCY=PATH")
+    frequency, path = value.split("=", 1)
+    frequency = frequency.strip()
+    path = path.strip()
+    if not frequency or "=" in frequency:
+        parser.error(f"invalid frequency label in {option_name}: {value!r}")
+    if not path:
+        parser.error(f"invalid directory path in {option_name}: {value!r}")
+    resolved_path = Path(path).expanduser().resolve()
+    if not resolved_path.is_dir():
+        parser.error(f"frequency directory does not exist or is not a directory: {resolved_path}")
+    return frequency, resolved_path
 
 
 def create_run_dir(log_dir: Path, randomly_searched_params: str = None) -> Path:
