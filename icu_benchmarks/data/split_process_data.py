@@ -632,6 +632,7 @@ def make_manifest_split_polars(
     group = vars[VarType.group]
     if group not in data[DataSegment.outcome].columns:
         raise ValueError(f"Manifest patient-ID column {group!r} is missing from evaluation outcomes")
+    _validate_mixed_outcome(data[DataSegment.outcome], vars, "manifest")
     manifest_ids = set(manifest[manifest_id].to_list())
     outcome_ids = set(data[DataSegment.outcome][group].to_list())
     if manifest_ids != outcome_ids:
@@ -642,19 +643,36 @@ def make_manifest_split_polars(
             f"(missing={missing[:5]}, extra={extra[:5]})"
         )
     validate_manifest_reference(manifest, data[DataSegment.outcome], vars, manifest_path)
+    split_ids = {
+        split: manifest.filter(pl.col("split") == split)
+        .select(manifest_id)
+        .rename({manifest_id: group})
+        for split in (DataSplit.train, DataSplit.val, DataSplit.test)
+    }
+    return _left_join_patient_splits(data, split_ids, vars)
+
+
+def _left_join_patient_splits(
+    data: dict[str, pl.DataFrame],
+    split_ids: dict[str, pl.DataFrame],
+    vars: dict[str, Union[str, list[str]]],
+) -> dict[str, dict[str, pl.DataFrame]]:
+    """Apply patient assignments with the same left-join semantics as YAIB splits."""
+    group = vars[VarType.group]
     result = {}
-    for split in (DataSplit.train, DataSplit.val, DataSplit.test):
-        requested = manifest.filter(pl.col("split") == split)[manifest_id]
+    for split, ids in split_ids.items():
+        typed_ids = ids.select(group).with_columns(pl.col(group).cast(pl.Int64))
         result[split] = {}
         for segment, frame in data.items():
             if group not in frame.columns:
                 raise ValueError(f"Evaluation {segment} data is missing patient-ID column {group!r}")
-            typed_ids = requested.cast(frame[group].dtype, strict=True)
-            observed = set(frame[group].to_list())
-            if not set(typed_ids.to_list()).issubset(observed):
-                raise ValueError(f"Evaluation {segment} data is missing manifest patients for split {split}")
-            result[split][segment] = frame.filter(pl.col(group).is_in(typed_ids)).sort(
-                [group, *_time_sort_key(frame, vars)], maintain_order=True
+            result[split][segment] = (
+                typed_ids.join(
+                    frame.with_columns(pl.col(group).cast(pl.Int64)),
+                    on=group,
+                    how="left",
+                )
+                .sort([group, *_time_sort_key(frame, vars)], maintain_order=True)
             )
     return result
 
@@ -1341,24 +1359,8 @@ def make_single_split_polars(
         DataSplit.test: stays[test].cast(pl.datatypes.Int64).to_frame(),
     }
 
-    data_split = {}
-    for fold in split.keys():  # Loop through splits (train / val / test)
-        # Loop through segments (DYNAMIC / STATIC / OUTCOME)
-        # set sort to true to make sure that IDs are reordered after scrambling earlier
-        data_split[fold] = {
-            data_type: split[fold]
-            .join(
-                data[data_type].with_columns(pl.col(_id).cast(pl.datatypes.Int64)),
-                on=_id,
-                how="left",
-            )
-            # Within a stay, keep the rows in time order: the recipe steps (fills, historical features) are row-ordered
-            .sort(by=[_id, *_time_sort_key(data[data_type], vars)], maintain_order=True)
-            for data_type in data.keys()
-        }
-
+    data_split = _left_join_patient_splits(data, split, vars)
     logging.debug(f"Data split: {data_split}")
-
     return data_split
 
 

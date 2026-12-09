@@ -30,7 +30,7 @@ from icu_benchmarks.data.mixed_frequency import (
 )
 from icu_benchmarks.data.preprocessor import PolarsClassificationPreprocessor
 import icu_benchmarks.data.split_process_data as split_process_data_module
-from icu_benchmarks.data.split_process_data import preprocess_mixed_frequency_data
+from icu_benchmarks.data.split_process_data import make_manifest_split_polars, make_single_split_polars, preprocess_mixed_frequency_data
 from icu_benchmarks.models.dl_models.rnn import LSTMNet
 from icu_benchmarks.models.dl_models.grud import GRUDNet
 from icu_benchmarks.models.train import train_common
@@ -297,6 +297,56 @@ def test_manifest_preprocessing_uses_saved_partitions_without_random_splitting(t
     assert view_dataset(observed.test["15min"], Split.test)._stay_order == view_dataset(
         expected.test["15min"], Split.test
     )._stay_order
+    for split in (Split.train, Split.val, Split.test):
+        for frequency in observed.views[split]:
+            assert observed.views[split][frequency][Segment.features].equals(
+                expected.views[split][frequency][Segment.features]
+            )
+
+
+def test_manifest_split_preserves_left_join_placeholders_and_order(tmp_path):
+    data = {
+        Segment.outcome: pl.DataFrame(
+            {"stay_id": range(6), "label": [0, 1, 0, 1, 0, 1]}
+        ),
+        Segment.dynamic: pl.DataFrame(
+            {
+                "stay_id": [0, 0, 2, 2, 3, 4, 5],
+                "time": [2, 0, 2, 0, 1, 0, 0],
+                "x": [20.0, 10.0, 22.0, 21.0, 30.0, 40.0, 50.0],
+            }
+        ),
+        Segment.static: pl.DataFrame(
+            {"stay_id": [0, 1, 3, 4, 5], "age": [40.0, 41.0, 43.0, 44.0, 45.0]}
+        ),
+    }
+    expected = make_single_split_polars(data, VARS, 2, 0, 2, 0, seed=7)
+    rows = [
+        {
+            "seed": 7,
+            "repetition": 0,
+            "fold": 0,
+            "split": split,
+            "stay_id": stay_id,
+        }
+        for split in (Split.train, Split.val, Split.test)
+        for stay_id in expected[split][Segment.outcome]["stay_id"].to_list()
+    ]
+    manifest = tmp_path / "split_manifest.parquet"
+    pl.DataFrame(rows).write_parquet(manifest)
+    observed = make_manifest_split_polars(data, VARS, manifest, expected_repetition=0, expected_fold=0)
+
+    for split in (Split.train, Split.val, Split.test):
+        for segment in data:
+            assert observed[split][segment].equals(expected[split][segment])
+    dynamic_split = next(split for split in (Split.train, Split.val, Split.test) if 1 in expected[split][Segment.outcome]["stay_id"])
+    static_split = next(split for split in (Split.train, Split.val, Split.test) if 2 in expected[split][Segment.outcome]["stay_id"])
+    assert observed[dynamic_split][Segment.dynamic].filter(pl.col("stay_id") == 1).height == 1
+    assert observed[dynamic_split][Segment.dynamic].filter(pl.col("stay_id") == 1)["x"].null_count() == 1
+    assert observed[static_split][Segment.static].filter(pl.col("stay_id") == 2).height == 1
+    assert observed[static_split][Segment.static].filter(pl.col("stay_id") == 2)["age"].null_count() == 1
+    ordering_split = next(split for split in (Split.train, Split.val, Split.test) if 0 in expected[split][Segment.outcome]["stay_id"])
+    assert observed[ordering_split][Segment.dynamic].filter(pl.col("stay_id") == 0)["time"].to_list() == [0, 2]
 
 
 def test_mismatched_ids_and_labels_are_rejected(tmp_path):
