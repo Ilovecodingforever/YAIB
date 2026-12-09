@@ -24,10 +24,10 @@ from icu_benchmarks.paired_inference import (
     paired_result_count,
     paired_output_status,
     prepare_paired_run,
-    recover_mixed_source_seed,
     repair_gpu_shadowed_target_metadata,
     validate_alignment,
     validate_manifest_reconstruction,
+    validate_mixed_source_manifests,
     validate_completed_paired_run,
     validate_source_run,
 )
@@ -137,13 +137,13 @@ def test_source_run_requires_final_test_metrics(tmp_path):
         validate_source_run(root / "repetition_0" / "fold_0")
 
 
-def test_mixed_source_root_discovers_folds_and_recovers_manifest_seed(tmp_path):
+def test_mixed_source_root_discovers_folds_and_validates_manifests(tmp_path):
     root = mixed_source_run(tmp_path)
     source, checkpoints = validate_source_run(root)
     assert source == root
     assert len(checkpoints) == 25
     assert checkpoints[(4, 4)] == root / "repetition_4" / "fold_4" / "model.joblib"
-    assert recover_mixed_source_seed(root / "repetition_0" / "fold_0") == (root, 17)
+    assert validate_mixed_source_manifests(root / "repetition_0" / "fold_0") == {17}
 
 
 def test_mixed_source_manifest_seed_and_location_metadata_are_validated(tmp_path):
@@ -151,20 +151,19 @@ def test_mixed_source_manifest_seed_and_location_metadata_are_validated(tmp_path
     manifest = root / "repetition_2" / "fold_3" / "split_manifest.parquet"
     manifest_df = pl.read_parquet(manifest).with_columns(pl.lit(18).alias("seed"))
     manifest_df.write_parquet(manifest)
-    with pytest.raises(ValueError, match="inconsistent seeds"):
-        recover_mixed_source_seed(root)
+    assert validate_mixed_source_manifests(root) == {17, 18}
 
     root = mixed_source_run(tmp_path / "location")
     manifest = root / "repetition_2" / "fold_3" / "split_manifest.parquet"
     manifest_df = pl.read_parquet(manifest).with_columns(pl.lit(1).alias("fold"))
     manifest_df.write_parquet(manifest)
     with pytest.raises(ValueError, match="does not match its path"):
-        recover_mixed_source_seed(root)
+        validate_mixed_source_manifests(root)
 
     root = mixed_source_run(tmp_path / "missing")
     (root / "repetition_4" / "fold_4" / "split_manifest.parquet").unlink()
     with pytest.raises(ValueError, match="Missing source split manifest"):
-        recover_mixed_source_seed(root)
+        validate_mixed_source_manifests(root)
 
 
 def test_mixed_paired_cli_only_requires_target_frequency_directory(tmp_path):
@@ -196,7 +195,7 @@ def test_mixed_paired_cli_only_requires_target_frequency_directory(tmp_path):
     assert args.paired_source_data_dir is None
 
 
-def test_mixed_paired_binding_recovers_source_assignments_and_seed(tmp_path):
+def test_mixed_paired_binding_recovers_source_assignments_without_using_seed(tmp_path):
     root = mixed_source_run(tmp_path)
     target = tmp_path / "hirid_15min"
     target.mkdir()
@@ -216,7 +215,7 @@ def test_mixed_paired_binding_recovers_source_assignments_and_seed(tmp_path):
         },
     )()
     assert run_module._bind_mixed_frequency_assignments(args, source_config_loaded=True, paired_fold_eval=True)
-    assert args.seed == 17
+    assert args.seed == 1234
     assert args.source_name == "hirid"
 
 
@@ -252,6 +251,7 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
     monkeypatch.setattr(cross_validation, "preprocess_mixed_frequency_data", fake_preprocess)
     monkeypatch.setattr(cross_validation, "train_common", fake_train)
     monkeypatch.setattr(cross_validation, "aggregate_results", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cross_validation, "validate_manifest_data_paths", lambda *args, **kwargs: None)
     cross_validation.execute_repeated_cv(
         target,
         output,
@@ -267,10 +267,52 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
         test_frequency_dir=target,
     )
     assert len(preprocess_calls) == len(train_calls) == 25
-    assert {call["seed"] for call in preprocess_calls} == {17}
+    assert {call["seed"] for call in preprocess_calls} == {1234}
     assert train_calls[0] == root / "repetition_0" / "fold_0"
     assert train_calls[-1] == root / "repetition_4" / "fold_4"
     assert all(call["test_frequency_dir"] == target for call in preprocess_calls)
+
+
+def test_manifest_provenance_prevents_resume_after_source_manifest_change(tmp_path):
+    root = mixed_source_run(tmp_path)
+    source, checkpoints = validate_source_run(root)
+    output = tmp_path / "paired-output"
+    metadata = prepare_paired_run(
+        output,
+        source,
+        checkpoints,
+        "hirid",
+        "hirid_15min",
+        "LSTM",
+        1234,
+        tmp_path / "hirid",
+        tmp_path / "hirid_15min",
+        source_seed_status="manifest_based; seed not used for patient membership",
+        train_frequency_dirs={"1h": tmp_path / "hirid", "5min": tmp_path / "hirid_5min"},
+        target_frequency="15min",
+        manifest_based=True,
+    )
+    assert metadata["split_protocol"] == "manifest_based"
+    assert len(metadata["source_manifests"]) == 25
+    manifest = root / "repetition_0" / "fold_0" / "split_manifest.parquet"
+    changed = pl.read_parquet(manifest).with_columns(pl.lit(999).alias("seed"))
+    changed.write_parquet(manifest)
+    with pytest.raises(ValueError, match="metadata does not match"):
+        prepare_paired_run(
+            output,
+            source,
+            checkpoints,
+            "hirid",
+            "hirid_15min",
+            "LSTM",
+            1234,
+            tmp_path / "hirid",
+            tmp_path / "hirid_15min",
+            source_seed_status="manifest_based; seed not used for patient membership",
+            train_frequency_dirs={"1h": tmp_path / "hirid", "5min": tmp_path / "hirid_5min"},
+            target_frequency="15min",
+            manifest_based=True,
+        )
 
 
 def test_corrupt_or_nonfinite_fold_metrics_are_not_valid(tmp_path):

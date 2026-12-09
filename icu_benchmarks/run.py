@@ -21,8 +21,8 @@ from icu_benchmarks.paired_inference import (
     validate_completed_paired_run,
     validate_source_run,
     mark_paired_complete,
-    recover_mixed_source_seed,
     source_run_from_dir,
+    validate_mixed_source_manifests,
 )
 from icu_benchmarks.run_utils import (
     parse_args,
@@ -112,14 +112,9 @@ def _bind_mixed_frequency_assignments(
                 raise ValueError("Paired evaluation cannot change the source training-frequency assignments")
         if args.test_frequency_dir is None:
             raise ValueError("Mixed-frequency paired evaluation requires --test-frequency-dir")
-        _, recovered_seed = recover_mixed_source_seed(args.source_dir)
-        if args.seed_explicit and args.seed != recovered_seed:
-            raise ValueError(f"Explicit evaluation seed {args.seed} disagrees with source seed {recovered_seed}")
-        if args.paired_source_seed is not None and args.paired_source_seed != recovered_seed:
-            raise ValueError(
-                f"--paired-source-seed {args.paired_source_seed} disagrees with source seed {recovered_seed}"
-            )
-        args.seed = recovered_seed
+        if args.paired_source_seed is not None:
+            raise ValueError("--paired-source-seed is not supported for manifest-based mixed-frequency evaluation")
+        validate_mixed_source_manifests(args.source_dir)
         if args.source_name is None:
             args.source_name = Path(next(iter(train_dirs.values()))).name
         gin.bind_parameter("execute_repeated_cv.train_frequency_dirs", train_dirs)
@@ -264,23 +259,25 @@ def main(my_args=tuple(sys.argv[1:])):
                 paired_source_seed = args.paired_source_seed
                 paired_source_frequency_dirs = None
                 paired_target_frequency = None
-            validate_alignment(
-                source_data_dir,
-                target_data_dir,
-                str(args.source_name),
-                str(target_name),
-                paired_source_seed,
-                file_names,
-                vars,
-            )
-            paired_parent = log_dir / "paired_5x5" / source_run.name
+            if not mixed_paired:
+                validate_alignment(
+                    source_data_dir,
+                    target_data_dir,
+                    str(args.source_name),
+                    str(target_name),
+                    paired_source_seed,
+                    file_names,
+                    vars,
+                )
+            paired_parent = log_dir / ("paired_5x5_manifest" if mixed_paired else "paired_5x5") / source_run.name
             run_dir = args.paired_run_dir or paired_parent
             paired_metadata = {}
             if mixed_paired:
                 paired_metadata = {
-                    "source_seed_status": "recovered_from_split_manifests",
+                    "source_seed_status": "manifest_based; seed not used for patient membership",
                     "train_frequency_dirs": paired_source_frequency_dirs,
                     "target_frequency": paired_target_frequency,
+                    "manifest_based": True,
                 }
             prepare_paired_run(
                 run_dir,

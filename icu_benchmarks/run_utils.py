@@ -210,7 +210,6 @@ def parse_args(args: Sequence[str]) -> Namespace:
     parser = build_parser()
     parsed = parser.parse_args(args)
     parsed.eval = parsed.eval or parsed.command == "evaluate"
-    parsed.seed_explicit = any(value == "-s" or value == "--seed" or value.startswith("--seed=") for value in args)
     if parsed.profile_interval <= 0:
         parser.error("--profile-interval must be positive")
     mixed_paired = parsed.paired_fold_eval and (
@@ -252,8 +251,8 @@ def parse_args(args: Sequence[str]) -> Namespace:
         if parsed.source_dir is None:
             parser.error("paired evaluation requires --source-dir")
         if mixed_paired:
-            if parsed.paired_source_seed is not None and parsed.seed_explicit and parsed.seed != parsed.paired_source_seed:
-                parser.error("--seed must equal --paired-source-seed when both are supplied")
+            if parsed.paired_source_seed is not None:
+                parser.error("--paired-source-seed is not supported for manifest-based mixed-frequency evaluation")
         else:
             if parsed.source_name is None:
                 parser.error("paired evaluation requires --source-name")

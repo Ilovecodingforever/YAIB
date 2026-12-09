@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,11 @@ import polars as pl
 
 from icu_benchmarks.constants import RunMode
 from icu_benchmarks.data.constants import DataSegment, VarType
-from icu_benchmarks.data.split_process_data import make_single_split_polars
+from icu_benchmarks.data.split_process_data import (
+    load_split_manifest,
+    make_single_split_polars,
+    validate_manifest_reference,
+)
 
 
 PAIRED_PROTOCOL = "paired_5x5"
@@ -110,30 +115,9 @@ def validate_source_run(source_dir: Path) -> tuple[Path, dict[tuple[int, int], P
     return source_run, checkpoints
 
 
-_MANIFEST_METADATA_COLUMNS = {"seed", "repetition", "fold", "split", "reference_path", "reference_sha256"}
-
-
 def _manifest_membership(path: Path) -> tuple[int, int, int, set[tuple[str, Any]]]:
     """Read one Stage 1 manifest without using it to construct a split."""
-    try:
-        manifest = pl.read_parquet(path)
-    except Exception as error:
-        raise ValueError(f"Unreadable split manifest: {path}") from error
-    required = _MANIFEST_METADATA_COLUMNS - {"reference_path", "reference_sha256"}
-    if not required.issubset(manifest.columns):
-        raise ValueError(f"Split manifest is missing metadata columns: {path}")
-    id_columns = [column for column in manifest.columns if column not in _MANIFEST_METADATA_COLUMNS]
-    if len(id_columns) != 1:
-        raise ValueError(f"Split manifest must contain exactly one stay-ID column: {path}")
-    id_column = id_columns[0]
-    values = {}
-    for column in ("seed", "repetition", "fold"):
-        unique = manifest.select(column).unique().to_series().to_list()
-        if len(unique) != 1 or unique[0] is None:
-            raise ValueError(f"Split manifest has invalid {column} metadata: {path}")
-        values[column] = int(unique[0])
-    if set(manifest["split"].drop_nulls().unique().to_list()) != {"train", "val", "test"}:
-        raise ValueError(f"Split manifest must contain train, val, and test rows: {path}")
+    manifest, id_column, seed, repetition, fold = load_split_manifest(path)
     memberships = set()
     for row in manifest.select(["split", id_column]).iter_rows():
         split, stay_id = row
@@ -142,11 +126,20 @@ def _manifest_membership(path: Path) -> tuple[int, int, int, set[tuple[str, Any]
         memberships.add((split, stay_id))
     if len({stay_id for _, stay_id in memberships}) != len(memberships):
         raise ValueError(f"Split manifest assigns a patient to multiple partitions: {path}")
-    return values["seed"], values["repetition"], values["fold"], memberships
+    return seed, repetition, fold, memberships
 
 
 def recover_mixed_source_seed(source_dir: Path) -> tuple[Path, int]:
     """Validate all source manifests and recover their common Stage 1 seed."""
+    source_run = source_run_from_dir(source_dir)
+    seeds = validate_mixed_source_manifests(source_run)
+    if len(seeds) != 1:
+        raise ValueError(f"Source split manifests contain inconsistent seeds: {sorted(seeds)}")
+    return source_run, seeds.pop()
+
+
+def validate_mixed_source_manifests(source_dir: Path) -> set[int]:
+    """Validate every source manifest without using its seed for splitting."""
     source_run = source_run_from_dir(source_dir)
     seeds = set()
     for repetition in range(PAIRED_REPETITIONS):
@@ -158,9 +151,25 @@ def recover_mixed_source_seed(source_dir: Path) -> tuple[Path, int]:
             if (manifest_repetition, manifest_fold) != (repetition, fold):
                 raise ValueError(f"Split manifest metadata does not match its path: {path}")
             seeds.add(seed)
-    if len(seeds) != 1:
-        raise ValueError(f"Source split manifests contain inconsistent seeds: {sorted(seeds)}")
-    return source_run, seeds.pop()
+    return seeds
+
+
+def validate_manifest_data_paths(
+    source_dir: Path,
+    data_dirs: list[Path],
+    file_names: dict[str, str] | None,
+    vars: dict[str, Any],
+) -> None:
+    """Validate every source/target outcome cohort before paired resume or evaluation."""
+    source_run = source_run_from_dir(source_dir)
+    manifest_path = source_run / "repetition_0" / "fold_0" / "split_manifest.parquet"
+    manifest, manifest_id, _, _, _ = load_split_manifest(manifest_path, expected_repetition=0, expected_fold=0)
+    manifest_ids = set(manifest[manifest_id].to_list())
+    for data_dir in data_dirs:
+        outcome = _outcomes(Path(data_dir), file_names, vars)
+        if set(outcome[vars[VarType.group]].to_list()) != manifest_ids:
+            raise ValueError(f"Outcome patient IDs differ from source manifest: {data_dir}")
+        validate_manifest_reference(manifest, outcome, vars, manifest_path)
 
 
 def validate_manifest_reconstruction(source_manifest: Path, reconstructed_manifest: Path) -> None:
@@ -301,6 +310,7 @@ def _request_metadata(
     source_seed_status: str = "explicit_user_supplied; not present in source artifacts",
     train_frequency_dirs: dict[str, Path] | None = None,
     target_frequency: str | None = None,
+    manifest_based: bool = False,
 ) -> dict[str, Any]:
     metadata = {
         "protocol": PAIRED_PROTOCOL,
@@ -323,6 +333,30 @@ def _request_metadata(
         }
     if target_frequency is not None:
         metadata["target_frequency"] = target_frequency
+    if manifest_based:
+        metadata["split_protocol"] = "manifest_based"
+        metadata["checkpoint_sha256"] = {
+            f"repetition_{repetition}/fold_{fold}": hashlib.sha256(path.read_bytes()).hexdigest()
+            for (repetition, fold), path in sorted(checkpoints.items())
+        }
+        metadata["source_manifests"] = {
+            f"repetition_{repetition}/fold_{fold}": {
+                "path": str(
+                    (Path(source_run) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet")
+                    .resolve()
+                ),
+                "sha256": hashlib.sha256(
+                    (
+                        Path(source_run)
+                        / f"repetition_{repetition}"
+                        / f"fold_{fold}"
+                        / "split_manifest.parquet"
+                    ).read_bytes()
+                ).hexdigest(),
+            }
+            for repetition in range(PAIRED_REPETITIONS)
+            for fold in range(PAIRED_FOLDS)
+        }
     return metadata
 
 
@@ -340,6 +374,7 @@ def prepare_paired_run(
     source_seed_status: str = "explicit_user_supplied; not present in source artifacts",
     train_frequency_dirs: dict[str, Path] | None = None,
     target_frequency: str | None = None,
+    manifest_based: bool = False,
 ) -> dict[str, Any]:
     """Create or validate a resumable paired output directory."""
     run_dir = Path(run_dir)
@@ -355,6 +390,7 @@ def prepare_paired_run(
         source_seed_status=source_seed_status,
         train_frequency_dirs=train_frequency_dirs,
         target_frequency=target_frequency,
+        manifest_based=manifest_based,
     )
     metadata_path = run_dir / "paired_eval_metadata.json"
     if run_dir.exists() and any(run_dir.iterdir()):

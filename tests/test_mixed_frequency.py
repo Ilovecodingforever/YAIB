@@ -29,6 +29,7 @@ from icu_benchmarks.data.mixed_frequency import (
     MixedFrequencyValidationSampler,
 )
 from icu_benchmarks.data.preprocessor import PolarsClassificationPreprocessor
+import icu_benchmarks.data.split_process_data as split_process_data_module
 from icu_benchmarks.data.split_process_data import preprocess_mixed_frequency_data
 from icu_benchmarks.models.dl_models.rnn import LSTMNet
 from icu_benchmarks.models.dl_models.grud import GRUDNet
@@ -261,6 +262,41 @@ def test_seen_frequency_can_be_used_as_the_paired_test_view(tmp_path):
     assert set(view_dataset(data.train["1h"])._stay_order).isdisjoint(
         set(view_dataset(data.test["1h"], Split.test)._stay_order)
     )
+
+
+def test_manifest_preprocessing_uses_saved_partitions_without_random_splitting(tmp_path, monkeypatch):
+    dirs = frequency_dirs(tmp_path)
+    manifest = tmp_path / "source" / "split_manifest.parquet"
+    expected = preprocess(tmp_path / "source_data", manifest=manifest)
+    output_manifest = tmp_path / "evaluation" / "split_manifest.parquet"
+
+    def fail_random_split(*args, **kwargs):
+        raise AssertionError("manifest-driven preprocessing must not generate a random split")
+
+    monkeypatch.setattr(split_process_data_module, "make_single_split_polars", fail_random_split)
+    observed = preprocess_mixed_frequency_data(
+        {"1h": dirs["1h"], "5min": dirs["5min"]},
+        test_frequency="15min",
+        test_frequency_dir=dirs["15min"],
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=999,
+        cv_repetitions=2,
+        cv_folds=2,
+        split_manifest_path=output_manifest,
+        source_split_manifest_path=manifest,
+    )
+    assert output_manifest.read_bytes() == manifest.read_bytes()
+    for frequency in ("1h", "5min"):
+        assert view_dataset(observed.train[frequency])._stay_order == view_dataset(expected.train[frequency])._stay_order
+        assert view_dataset(observed.val[frequency], Split.val)._stay_order == view_dataset(
+            expected.val[frequency], Split.val
+        )._stay_order
+    assert view_dataset(observed.test["15min"], Split.test)._stay_order == view_dataset(
+        expected.test["15min"], Split.test
+    )._stay_order
 
 
 def test_mismatched_ids_and_labels_are_rejected(tmp_path):
@@ -734,6 +770,72 @@ def test_mixed_train_common_cpu_smoke(tmp_path, monkeypatch):
         and state.get("best_model_score") is not None
         for state in saved_callback_states
     )
+
+
+def test_manifest_checkpoint_evaluation_cpu_smoke(tmp_path):
+    gin.clear_config()
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("CommonPolarsDataset.vars", VARS)
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+    source_manifest = tmp_path / "source" / "split_manifest.parquet"
+    source_data = preprocess(tmp_path / "source_data", manifest=source_manifest)
+    source_log = tmp_path / "source_log"
+    source_log.mkdir()
+    train_common(
+        source_data,
+        log_dir=source_log,
+        model=LSTMNet,
+        mode=RunMode.classification,
+        epochs=1,
+        patience=1,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        ram_cache=False,
+        persistent_workers=False,
+        precision=32,
+        mixed_seed=19,
+    )
+
+    evaluation_manifest = tmp_path / "evaluation" / "split_manifest.parquet"
+    evaluation_dirs = frequency_dirs(tmp_path / "evaluation_data")
+    evaluation_data = preprocess_mixed_frequency_data(
+        {"1h": evaluation_dirs["1h"], "5min": evaluation_dirs["5min"]},
+        test_frequency="15min",
+        test_frequency_dir=evaluation_dirs["15min"],
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=999,
+        cv_repetitions=2,
+        cv_folds=2,
+        split_manifest_path=evaluation_manifest,
+        source_split_manifest_path=source_manifest,
+    )
+    evaluation_log = tmp_path / "evaluation_log"
+    evaluation_log.mkdir()
+    result = train_common(
+        evaluation_data,
+        log_dir=evaluation_log,
+        model=LSTMNet,
+        mode=RunMode.classification,
+        eval_only=True,
+        load_weights=True,
+        source_dir=source_log,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        ram_cache=False,
+        persistent_workers=False,
+        precision=32,
+        mixed_seed=999,
+    )
+    assert np.isfinite(result)
+    assert (evaluation_log / "test_metrics.json").exists()
+    assert evaluation_manifest.read_bytes() == source_manifest.read_bytes()
 
 
 def test_train_common_restores_an_earlier_best_checkpoint(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import pickle
+import shutil
 from numbers import Real
 from pathlib import Path
 from timeit import default_timer as timer
@@ -316,6 +317,7 @@ def preprocess_mixed_frequency_data(
     split_manifest_path: Optional[Path | str] = None,
     include_test_frequency: bool = True,
     allow_test_frequency_overlap: bool = False,
+    source_split_manifest_path: Optional[Path | str] = None,
     frequency_data_dirs: Optional[dict[str, Path]] = None,
 ) -> MixedFrequencyData:
     """Preprocess arbitrary training-frequency views and one held-out test view."""
@@ -397,18 +399,31 @@ def preprocess_mixed_frequency_data(
         if observed != canonical_outcomes:
             raise ValueError(f"Frequency {frequency!r} stay IDs or labels do not match the {canonical_frequency!r} view.")
 
-    canonical_split = make_single_split_polars(
-        raw_by_frequency[canonical_frequency],
-        vars,
-        cv_repetitions=cv_repetitions,
-        repetition_index=repetition_index,
-        cv_folds=cv_folds,
-        fold_index=fold_index,
-        train_size=train_size,
-        seed=seed,
-        debug=debug,
-        runmode=RunMode.classification,
-    )
+    if source_split_manifest_path is not None:
+        canonical_split = make_manifest_split_polars(
+            raw_by_frequency[canonical_frequency],
+            vars,
+            source_split_manifest_path,
+            expected_repetition=repetition_index,
+            expected_fold=fold_index,
+        )
+        if split_manifest_path is not None:
+            Path(split_manifest_path).parent.mkdir(parents=True, exist_ok=True)
+            if Path(source_split_manifest_path).resolve() != Path(split_manifest_path).resolve():
+                shutil.copyfile(source_split_manifest_path, split_manifest_path)
+    else:
+        canonical_split = make_single_split_polars(
+            raw_by_frequency[canonical_frequency],
+            vars,
+            cv_repetitions=cv_repetitions,
+            repetition_index=repetition_index,
+            cv_folds=cv_folds,
+            fold_index=fold_index,
+            train_size=train_size,
+            seed=seed,
+            debug=debug,
+            runmode=RunMode.classification,
+        )
     split_by_frequency = {
         canonical_frequency: canonical_split,
         **{
@@ -418,7 +433,7 @@ def preprocess_mixed_frequency_data(
         },
     }
 
-    if split_manifest_path is not None:
+    if split_manifest_path is not None and source_split_manifest_path is None:
         canonical_reference = outcome_by_frequency[canonical_frequency].sort(vars[VarType.group]).select(
             [vars[VarType.group], vars[VarType.label]]
         )
@@ -521,6 +536,127 @@ def _validate_mixed_outcome(outcome: pl.DataFrame, vars: dict, frequency: str) -
         raise ValueError(f"Frequency {frequency!r} outcomes contain missing stay IDs or labels.")
     if outcome[group].n_unique() != outcome.height:
         raise ValueError(f"Frequency {frequency!r} outcomes contain duplicate stay IDs.")
+
+
+def load_split_manifest(
+    path: Path | str,
+    *,
+    expected_repetition: Optional[int] = None,
+    expected_fold: Optional[int] = None,
+) -> tuple[pl.DataFrame, str, int, int, int]:
+    """Load and strictly validate one saved split manifest."""
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        raise ValueError(f"Missing split manifest: {manifest_path}")
+    try:
+        manifest = pl.read_parquet(manifest_path)
+    except Exception as error:
+        raise ValueError(f"Unreadable split manifest: {manifest_path}") from error
+    required = {"seed", "repetition", "fold", "split"}
+    if not required.issubset(manifest.columns):
+        raise ValueError(f"Split manifest is missing metadata columns: {manifest_path}")
+    id_columns = [
+        column
+        for column in manifest.columns
+        if column not in {"seed", "repetition", "fold", "split", "reference_path", "reference_sha256"}
+    ]
+    if len(id_columns) != 1:
+        raise ValueError(f"Split manifest must contain exactly one stay-ID column: {manifest_path}")
+    id_column = id_columns[0]
+    metadata = {}
+    for column in ("seed", "repetition", "fold"):
+        values = manifest.select(column).unique().to_series().to_list()
+        if len(values) != 1 or values[0] is None:
+            raise ValueError(f"Split manifest has invalid {column} metadata: {manifest_path}")
+        try:
+            metadata[column] = int(values[0])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Split manifest has invalid {column} metadata: {manifest_path}") from error
+    if expected_repetition is not None and metadata["repetition"] != expected_repetition:
+        raise ValueError(f"Split manifest repetition does not match its path: {manifest_path}")
+    if expected_fold is not None and metadata["fold"] != expected_fold:
+        raise ValueError(f"Split manifest fold does not match its path: {manifest_path}")
+    if manifest[id_column].null_count():
+        raise ValueError(f"Split manifest contains missing patient IDs: {manifest_path}")
+    if set(manifest["split"].unique().to_list()) != {DataSplit.train, DataSplit.val, DataSplit.test}:
+        raise ValueError(f"Split manifest must contain train, val, and test assignments: {manifest_path}")
+    if manifest.select(["split", id_column]).is_duplicated().any():
+        raise ValueError(f"Split manifest contains duplicate patient assignments: {manifest_path}")
+    partition_ids = {
+        split: set(manifest.filter(pl.col("split") == split)[id_column].to_list())
+        for split in (DataSplit.train, DataSplit.val, DataSplit.test)
+    }
+    if not (
+        partition_ids[DataSplit.train].isdisjoint(partition_ids[DataSplit.val])
+        and partition_ids[DataSplit.train].isdisjoint(partition_ids[DataSplit.test])
+        and partition_ids[DataSplit.val].isdisjoint(partition_ids[DataSplit.test])
+    ):
+        raise ValueError(f"Split manifest assigns a patient to multiple partitions: {manifest_path}")
+    return manifest, id_column, metadata["seed"], metadata["repetition"], metadata["fold"]
+
+
+def _manifest_reference_hash(outcome: pl.DataFrame, vars: dict) -> str:
+    group = vars[VarType.group]
+    label = vars[VarType.label]
+    canonical = json.dumps(
+        outcome.select([group, label]).sort(group).to_dict(as_series=False), sort_keys=True, default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def validate_manifest_reference(manifest: pl.DataFrame, outcome: pl.DataFrame, vars: dict, path: Path | str) -> None:
+    """Validate saved outcome identity, including relocated source directories."""
+    if "reference_sha256" not in manifest.columns:
+        return
+    hashes = manifest.select("reference_sha256").unique().to_series().to_list()
+    if len(hashes) != 1 or hashes[0] is None:
+        raise ValueError(f"Split manifest has invalid reference identity: {path}")
+    if hashes[0] != _manifest_reference_hash(outcome, vars):
+        raise ValueError(f"Split manifest reference outcomes differ from the evaluation data: {path}")
+
+
+def make_manifest_split_polars(
+    data: dict[str, pl.DataFrame],
+    vars: dict,
+    manifest_path: Path | str,
+    *,
+    expected_repetition: Optional[int] = None,
+    expected_fold: Optional[int] = None,
+) -> dict[str, dict[str, pl.DataFrame]]:
+    """Partition data using saved patient assignments without random splitting."""
+    manifest, manifest_id, _, _, _ = load_split_manifest(
+        manifest_path,
+        expected_repetition=expected_repetition,
+        expected_fold=expected_fold,
+    )
+    group = vars[VarType.group]
+    if group not in data[DataSegment.outcome].columns:
+        raise ValueError(f"Manifest patient-ID column {group!r} is missing from evaluation outcomes")
+    manifest_ids = set(manifest[manifest_id].to_list())
+    outcome_ids = set(data[DataSegment.outcome][group].to_list())
+    if manifest_ids != outcome_ids:
+        missing = sorted(manifest_ids - outcome_ids)
+        extra = sorted(outcome_ids - manifest_ids)
+        raise ValueError(
+            "Manifest and evaluation outcomes have different patient IDs "
+            f"(missing={missing[:5]}, extra={extra[:5]})"
+        )
+    validate_manifest_reference(manifest, data[DataSegment.outcome], vars, manifest_path)
+    result = {}
+    for split in (DataSplit.train, DataSplit.val, DataSplit.test):
+        requested = manifest.filter(pl.col("split") == split)[manifest_id]
+        result[split] = {}
+        for segment, frame in data.items():
+            if group not in frame.columns:
+                raise ValueError(f"Evaluation {segment} data is missing patient-ID column {group!r}")
+            typed_ids = requested.cast(frame[group].dtype, strict=True)
+            observed = set(frame[group].to_list())
+            if not set(typed_ids.to_list()).issubset(observed):
+                raise ValueError(f"Evaluation {segment} data is missing manifest patients for split {split}")
+            result[split][segment] = frame.filter(pl.col(group).is_in(typed_ids)).sort(
+                [group, *_time_sort_key(frame, vars)], maintain_order=True
+            )
+    return result
 
 
 def _apply_mixed_split(
