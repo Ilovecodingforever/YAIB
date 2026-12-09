@@ -112,20 +112,22 @@ def build_parser() -> ArgumentParser:
         "--paired-fold-eval",
         default=False,
         action=BOA,
-        help="Evaluate matching source checkpoints over all five repetitions and folds (requires --eval).",
+        help="Evaluate matching source checkpoints over all five repetitions and folds (requires --eval); "
+        "mixed-frequency runs accept a training-run root.",
     )
     parser.add_argument(
         "--paired-source-seed",
         type=int,
         help=(
-            "User-supplied seed assertion for the source training splits; current source artifacts do not record "
-            "this seed (required for paired evaluation)."
+            "Seed assertion for legacy single-frequency paired evaluation. Mixed-frequency paired evaluation "
+            "recovers the seed from source split manifests."
         ),
     )
     parser.add_argument(
         "--paired-source-data-dir",
         type=Path,
-        help="Processed source outcome-data directory used for paired alignment checks.",
+        help="Processed source outcome-data directory used for legacy paired alignment checks; mixed-frequency "
+        "paired evaluation recovers a training view from the source config.",
     )
     parser.add_argument(
         "--paired-run-dir",
@@ -146,7 +148,12 @@ def build_parser() -> ArgumentParser:
         help="Finetune model with amount of train data.",
     )
     parser.add_argument("-sn", "--source-name", type=Path, help="Name of the source dataset.")
-    parser.add_argument("--source-dir", type=Path, help="Directory containing gin and model weights.")
+    parser.add_argument(
+        "--source-dir",
+        type=Path,
+        help="Directory containing gin and model weights; paired mixed-frequency evaluation accepts the run root "
+        "or a legacy repetition_0/fold_0 directory.",
+    )
     parser.add_argument(
         "-sa",
         "--samples",
@@ -203,20 +210,27 @@ def parse_args(args: Sequence[str]) -> Namespace:
     parser = build_parser()
     parsed = parser.parse_args(args)
     parsed.eval = parsed.eval or parsed.command == "evaluate"
+    parsed.seed_explicit = any(value == "-s" or value == "--seed" or value.startswith("--seed=") for value in args)
     if parsed.profile_interval <= 0:
         parser.error("--profile-interval must be positive")
+    mixed_paired = parsed.paired_fold_eval and (
+        parsed.train_frequency_dirs is not None or parsed.test_frequency_dir is not None
+    )
     if parsed.train_frequency_dirs is not None or parsed.test_frequency_dir is not None:
-        if parsed.train_frequency_dirs is None or parsed.test_frequency_dir is None:
+        if parsed.train_frequency_dirs is None and not (parsed.paired_fold_eval and parsed.test_frequency_dir is not None):
             parser.error("mixed-frequency mode requires both --train-frequency-dirs and --test-frequency-dir")
-        parsed.train_frequency_dirs = _parse_frequency_dirs(
-            parsed.train_frequency_dirs, parser, "--train-frequency-dirs", minimum=2
-        )
+        if parsed.train_frequency_dirs is not None:
+            parsed.train_frequency_dirs = _parse_frequency_dirs(
+                parsed.train_frequency_dirs, parser, "--train-frequency-dirs", minimum=2
+            )
+        if parsed.test_frequency_dir is None:
+            parser.error("mixed-frequency mode requires --test-frequency-dir")
         test_frequency, test_path = _parse_frequency_dir(
             parsed.test_frequency_dir, parser, "--test-frequency-dir"
         )
-        if test_frequency in parsed.train_frequency_dirs:
+        if parsed.train_frequency_dirs is not None and test_frequency in parsed.train_frequency_dirs and not mixed_paired:
             parser.error(f"test frequency {test_frequency!r} is also configured as a training frequency")
-        if test_path in parsed.train_frequency_dirs.values():
+        if parsed.train_frequency_dirs is not None and test_path in parsed.train_frequency_dirs.values() and not mixed_paired:
             parser.error("training and test frequency paths must be distinct")
         parsed.test_frequency = test_frequency
         parsed.test_frequency_dir = test_path
@@ -224,8 +238,6 @@ def parse_args(args: Sequence[str]) -> Namespace:
             parser.error("mixed-frequency mode does not support preprocessing caches yet")
         if parsed.complete_train:
             parser.error("mixed-frequency mode does not support --complete-train")
-        if parsed.paired_fold_eval:
-            parser.error("mixed-frequency mode does not support --paired-fold-eval")
         if parsed.split_reference_outcomes_path is not None:
             parser.error("mixed-frequency mode does not support reference-based splitting")
     paired_options_used = any(
@@ -237,14 +249,20 @@ def parse_args(args: Sequence[str]) -> Namespace:
             parser.error("--paired-fold-eval requires --eval or the evaluate command")
         if parsed.fine_tune is not None or parsed.complete_train or parsed.samples is not None:
             parser.error("--paired-fold-eval cannot be combined with fine-tuning, complete training, or --samples")
-        if parsed.source_dir is None or parsed.source_name is None:
-            parser.error("paired evaluation requires --source-dir and --source-name")
-        if parsed.paired_source_seed is None:
-            parser.error("paired evaluation requires --paired-source-seed")
-        if parsed.seed != parsed.paired_source_seed:
-            parser.error("--seed must equal --paired-source-seed for paired evaluation")
-        if parsed.paired_source_data_dir is None:
-            parser.error("paired evaluation requires --paired-source-data-dir")
+        if parsed.source_dir is None:
+            parser.error("paired evaluation requires --source-dir")
+        if mixed_paired:
+            if parsed.paired_source_seed is not None and parsed.seed_explicit and parsed.seed != parsed.paired_source_seed:
+                parser.error("--seed must equal --paired-source-seed when both are supplied")
+        else:
+            if parsed.source_name is None:
+                parser.error("paired evaluation requires --source-name")
+            if parsed.paired_source_seed is None:
+                parser.error("paired evaluation requires --paired-source-seed")
+            if parsed.seed != parsed.paired_source_seed:
+                parser.error("--seed must equal --paired-source-seed for paired evaluation")
+            if parsed.paired_source_data_dir is None:
+                parser.error("paired evaluation requires --paired-source-data-dir")
     elif paired_options_used:
         parser.error("paired evaluation options require --paired-fold-eval")
     return parsed

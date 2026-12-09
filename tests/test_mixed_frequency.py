@@ -241,6 +241,28 @@ def test_frequency_assignment_combinations_preserve_labels_and_splits(tmp_path, 
     assert train_ids.isdisjoint(test_ids)
 
 
+def test_seen_frequency_can_be_used_as_the_paired_test_view(tmp_path):
+    dirs = frequency_dirs(tmp_path)
+    data = preprocess_mixed_frequency_data(
+        {"1h": dirs["1h"], "5min": dirs["5min"]},
+        test_frequency="1h",
+        test_frequency_dir=dirs["1h"],
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=7,
+        cv_repetitions=2,
+        cv_folds=2,
+        allow_test_frequency_overlap=True,
+    )
+    assert tuple(data.train) == ("1h", "5min")
+    assert tuple(data.test) == ("1h",)
+    assert set(view_dataset(data.train["1h"])._stay_order).isdisjoint(
+        set(view_dataset(data.test["1h"], Split.test)._stay_order)
+    )
+
+
 def test_mismatched_ids_and_labels_are_rejected(tmp_path):
     dirs = frequency_dirs(tmp_path)
     outcome = pl.read_parquet(dirs["5min"] / "outc.parquet").with_columns(

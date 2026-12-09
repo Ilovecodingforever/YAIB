@@ -196,6 +196,19 @@ uv run icu-benchmarks train -d /path/to/hirid -n hirid_mixed -t BinaryClassifica
   --test-frequency-dir 1h=/path/to/hirid --tune
 ```
 
+For Stage 1 paired 5x5 evaluation, pass the root of the mixed training run. YAIB discovers all 25 checkpoints and split manifests, recovers the training seed from those manifests, and uses the requested target frequency for held-out evaluation. The training-frequency arguments are recovered from the source `train_config.gin`:
+
+```bash
+uv run icu-benchmarks evaluate -d /path/to/hirid_15min -n hirid_15min \
+  -t BinaryClassification -tn Mortality24 -m LSTM \
+  --source-dir /path/to/mixed_run \
+  --paired-fold-eval \
+  --test-frequency-dir 15min=/path/to/hirid_15min \
+  -l /path/to/evaluation_logs
+```
+
+The same command can evaluate a seen training view by changing only the target assignment, for example `--test-frequency-dir 1h=/path/to/hirid` or `5min=/path/to/hirid_5min`. Each target frequency must be evaluated in a separate output directory. Stage 1 reconstructs splits from the recovered seed and checks the generated memberships against the saved manifests; it does not yet use the manifests to construct splits. To compare against the original mixed run, compare each corresponding `repetition_i/fold_j/test_metrics.json` (AUC, PR, and loss where available) and patient-ID output before comparing aggregate files.
+
 Alternatively, the easiest method to train all the models in the paper is to run these commands from the repository root:
 
 ```bash

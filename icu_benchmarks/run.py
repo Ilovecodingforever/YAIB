@@ -21,6 +21,8 @@ from icu_benchmarks.paired_inference import (
     validate_completed_paired_run,
     validate_source_run,
     mark_paired_complete,
+    recover_mixed_source_seed,
+    source_run_from_dir,
 )
 from icu_benchmarks.run_utils import (
     parse_args,
@@ -93,8 +95,37 @@ def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
         )
 
 
-def _bind_mixed_frequency_assignments(args, source_config_loaded: bool = False) -> None:
+def _bind_mixed_frequency_assignments(
+    args, source_config_loaded: bool = False, paired_fold_eval: bool = False
+) -> bool:
     configured = _configured_mixed_frequency_assignments()
+    if source_config_loaded and paired_fold_eval and (
+        args.train_frequency_dirs is not None or args.test_frequency_dir is not None
+    ):
+        if configured is None:
+            raise ValueError("Mixed-frequency paired evaluation requires mixed-frequency assignments in the source config")
+        train_dirs, _, _ = configured
+        if args.train_frequency_dirs is not None:
+            requested = {key: str(path.expanduser().resolve()) for key, path in args.train_frequency_dirs.items()}
+            configured_paths = {key: str(Path(path).expanduser().resolve()) for key, path in train_dirs.items()}
+            if requested != configured_paths:
+                raise ValueError("Paired evaluation cannot change the source training-frequency assignments")
+        if args.test_frequency_dir is None:
+            raise ValueError("Mixed-frequency paired evaluation requires --test-frequency-dir")
+        _, recovered_seed = recover_mixed_source_seed(args.source_dir)
+        if args.seed_explicit and args.seed != recovered_seed:
+            raise ValueError(f"Explicit evaluation seed {args.seed} disagrees with source seed {recovered_seed}")
+        if args.paired_source_seed is not None and args.paired_source_seed != recovered_seed:
+            raise ValueError(
+                f"--paired-source-seed {args.paired_source_seed} disagrees with source seed {recovered_seed}"
+            )
+        args.seed = recovered_seed
+        if args.source_name is None:
+            args.source_name = Path(next(iter(train_dirs.values()))).name
+        gin.bind_parameter("execute_repeated_cv.train_frequency_dirs", train_dirs)
+        gin.bind_parameter("execute_repeated_cv.test_frequency", args.test_frequency)
+        gin.bind_parameter("execute_repeated_cv.test_frequency_dir", str(args.test_frequency_dir))
+        return True
     if source_config_loaded and configured is not None and args.train_frequency_dirs is None:
         raise ValueError(
             "The source train_config.gin contains mixed-frequency assignments; "
@@ -107,6 +138,7 @@ def _bind_mixed_frequency_assignments(args, source_config_loaded: bool = False) 
         )
         gin.bind_parameter("execute_repeated_cv.test_frequency", args.test_frequency)
         gin.bind_parameter("execute_repeated_cv.test_frequency_dir", str(args.test_frequency_dir))
+    return False
 
 
 def main(my_args=tuple(sys.argv[1:])):
@@ -130,6 +162,10 @@ def main(my_args=tuple(sys.argv[1:])):
     experiment = args.experiment
     source_dir = args.source_dir
     paired_fold_eval = args.paired_fold_eval
+    if paired_fold_eval and args.source_name is None and args.test_frequency_dir is not None:
+        source_run = source_run_from_dir(source_dir)
+        if len(source_run.parents) > 2 and source_run.parents[1].name in {args.task, args.task_name}:
+            args.source_name = source_run.parents[2].name
     modalities = args.modalities
     if modalities:
         logging.debug(f"Binding modalities: {modalities}")
@@ -203,24 +239,49 @@ def main(my_args=tuple(sys.argv[1:])):
             name_datasets(args.name, args.name, args.name)
         source_dir = args.source_dir
         logging.info(f"Will load weights from {source_dir} and bind train gin-config. Note: this might override your config.")
-        gin.parse_config_file(source_dir / "train_config.gin")
+        source_config_dir = source_dir
+        if paired_fold_eval:
+            source_config_dir = source_run_from_dir(source_dir) / "repetition_0" / "fold_0"
+        gin.parse_config_file(source_config_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
-        _bind_mixed_frequency_assignments(args, source_config_loaded=True)
+        mixed_paired = _bind_mixed_frequency_assignments(
+            args, source_config_loaded=True, paired_fold_eval=paired_fold_eval
+        )
         if paired_fold_eval:
             source_run, source_checkpoints = validate_source_run(source_dir)
             file_names = resolve_gin_value(gin.query_parameter("preprocess.file_names"))
             vars = resolve_gin_value(gin.query_parameter("preprocess.vars"))
+            if mixed_paired:
+                configured = _configured_mixed_frequency_assignments()
+                source_data_dir = Path(next(iter(configured[0].values())))
+                target_data_dir = args.test_frequency_dir
+                paired_source_seed = args.seed
+                paired_source_frequency_dirs = configured[0]
+                paired_target_frequency = args.test_frequency
+            else:
+                source_data_dir = args.paired_source_data_dir
+                target_data_dir = data_dir
+                paired_source_seed = args.paired_source_seed
+                paired_source_frequency_dirs = None
+                paired_target_frequency = None
             validate_alignment(
-                args.paired_source_data_dir,
-                data_dir,
+                source_data_dir,
+                target_data_dir,
                 str(args.source_name),
                 str(target_name),
-                args.paired_source_seed,
+                paired_source_seed,
                 file_names,
                 vars,
             )
             paired_parent = log_dir / "paired_5x5" / source_run.name
             run_dir = args.paired_run_dir or paired_parent
+            paired_metadata = {}
+            if mixed_paired:
+                paired_metadata = {
+                    "source_seed_status": "recovered_from_split_manifests",
+                    "train_frequency_dirs": paired_source_frequency_dirs,
+                    "target_frequency": paired_target_frequency,
+                }
             prepare_paired_run(
                 run_dir,
                 source_run,
@@ -228,9 +289,10 @@ def main(my_args=tuple(sys.argv[1:])):
                 str(args.source_name),
                 str(target_name),
                 model,
-                args.paired_source_seed,
-                args.paired_source_data_dir,
-                data_dir,
+                paired_source_seed,
+                source_data_dir,
+                target_data_dir,
+                **paired_metadata,
             )
         else:
             run_dir = create_run_dir(log_dir)

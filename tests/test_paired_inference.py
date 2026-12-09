@@ -4,7 +4,9 @@ import json
 from pathlib import Path
 from statistics import mean, pstdev
 import subprocess
+import shutil
 
+import gin
 import polars as pl
 import pytest
 
@@ -22,8 +24,10 @@ from icu_benchmarks.paired_inference import (
     paired_result_count,
     paired_output_status,
     prepare_paired_run,
+    recover_mixed_source_seed,
     repair_gpu_shadowed_target_metadata,
     validate_alignment,
+    validate_manifest_reconstruction,
     validate_completed_paired_run,
     validate_source_run,
 )
@@ -31,6 +35,13 @@ from icu_benchmarks.run_utils import parse_args
 
 
 VARS = {"GROUP": "stay_id", "LABEL": "label"}
+
+
+@pytest.fixture(autouse=True)
+def clean_gin():
+    gin.clear_config()
+    yield
+    gin.clear_config()
 
 
 def write_aggregate_files(output: Path) -> None:
@@ -64,6 +75,37 @@ def source_run(tmp_path: Path, config: str = "model = 'same'\n") -> Path:
     return root
 
 
+def mixed_source_run(tmp_path: Path, seed: int = 17) -> Path:
+    config = (
+        "execute_repeated_cv.train_frequency_dirs = "
+        f"{{'1h': '{tmp_path / 'hirid'}', '5min': '{tmp_path / 'hirid_5min'}'}}\n"
+        "execute_repeated_cv.test_frequency = '15min'\n"
+        f"execute_repeated_cv.test_frequency_dir = '{tmp_path / 'hirid_15min'}'\n"
+    )
+    root = source_run(tmp_path, config)
+    for repetition in range(PAIRED_REPETITIONS):
+        for fold in range(PAIRED_FOLDS):
+            split = make_single_split_polars(
+                {DataSegment.outcome: outcomes()}, VARS, 5, repetition, 5, fold, seed=seed
+            )
+            rows = []
+            for split_name in ("train", "val", "test"):
+                rows.extend(
+                    {
+                        "seed": seed,
+                        "repetition": repetition,
+                        "fold": fold,
+                        "split": split_name,
+                        "stay_id": stay_id,
+                    }
+                    for stay_id in split[split_name][DataSegment.outcome]["stay_id"].to_list()
+                )
+            pl.DataFrame(rows).write_parquet(
+                root / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+            )
+    return root
+
+
 def outcomes(ids=range(20)) -> pl.DataFrame:
     ids = list(ids)
     return pl.DataFrame({"stay_id": ids, "label": [value % 2 for value in ids]})
@@ -93,6 +135,142 @@ def test_source_run_requires_final_test_metrics(tmp_path):
     (root / "repetition_1" / "fold_3" / "test_metrics.json").unlink()
     with pytest.raises(ValueError, match="Missing or invalid source test metrics"):
         validate_source_run(root / "repetition_0" / "fold_0")
+
+
+def test_mixed_source_root_discovers_folds_and_recovers_manifest_seed(tmp_path):
+    root = mixed_source_run(tmp_path)
+    source, checkpoints = validate_source_run(root)
+    assert source == root
+    assert len(checkpoints) == 25
+    assert checkpoints[(4, 4)] == root / "repetition_4" / "fold_4" / "model.joblib"
+    assert recover_mixed_source_seed(root / "repetition_0" / "fold_0") == (root, 17)
+
+
+def test_mixed_source_manifest_seed_and_location_metadata_are_validated(tmp_path):
+    root = mixed_source_run(tmp_path)
+    manifest = root / "repetition_2" / "fold_3" / "split_manifest.parquet"
+    manifest_df = pl.read_parquet(manifest).with_columns(pl.lit(18).alias("seed"))
+    manifest_df.write_parquet(manifest)
+    with pytest.raises(ValueError, match="inconsistent seeds"):
+        recover_mixed_source_seed(root)
+
+    root = mixed_source_run(tmp_path / "location")
+    manifest = root / "repetition_2" / "fold_3" / "split_manifest.parquet"
+    manifest_df = pl.read_parquet(manifest).with_columns(pl.lit(1).alias("fold"))
+    manifest_df.write_parquet(manifest)
+    with pytest.raises(ValueError, match="does not match its path"):
+        recover_mixed_source_seed(root)
+
+    root = mixed_source_run(tmp_path / "missing")
+    (root / "repetition_4" / "fold_4" / "split_manifest.parquet").unlink()
+    with pytest.raises(ValueError, match="Missing source split manifest"):
+        recover_mixed_source_seed(root)
+
+
+def test_mixed_paired_cli_only_requires_target_frequency_directory(tmp_path):
+    root = mixed_source_run(tmp_path)
+    target = tmp_path / "hirid_15min"
+    target.mkdir()
+    args = parse_args(
+        [
+            "evaluate",
+            "-d",
+            str(target),
+            "-n",
+            "hirid_15min",
+            "-t",
+            "BinaryClassification",
+            "-m",
+            "LSTM",
+            "--source-dir",
+            str(root),
+            "--paired-fold-eval",
+            "--test-frequency-dir",
+            f"15min={target}",
+        ]
+    )
+    assert args.paired_fold_eval
+    assert args.train_frequency_dirs is None
+    assert args.test_frequency == "15min"
+    assert args.paired_source_seed is None
+    assert args.paired_source_data_dir is None
+
+
+def test_mixed_paired_binding_recovers_source_assignments_and_seed(tmp_path):
+    root = mixed_source_run(tmp_path)
+    target = tmp_path / "hirid_15min"
+    target.mkdir()
+    gin.parse_config_file(root / "repetition_0" / "fold_0" / "train_config.gin")
+    args = type(
+        "Args",
+        (),
+        {
+            "train_frequency_dirs": None,
+            "test_frequency": "15min",
+            "test_frequency_dir": target,
+            "source_dir": root,
+            "seed": 1234,
+            "seed_explicit": False,
+            "paired_source_seed": None,
+            "source_name": None,
+        },
+    )()
+    assert run_module._bind_mixed_frequency_assignments(args, source_config_loaded=True, paired_fold_eval=True)
+    assert args.seed == 17
+    assert args.source_name == "hirid"
+
+
+def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monkeypatch):
+    root = mixed_source_run(tmp_path)
+    target = tmp_path / "hirid_15min"
+    target.mkdir()
+    output = tmp_path / "paired-output"
+    preprocess_calls = []
+    train_calls = []
+
+    gin.bind_parameter("preprocess.file_names", {DataSegment.outcome: "outc.parquet"})
+    gin.bind_parameter("preprocess.preprocessor", object)
+    gin.bind_parameter("preprocess.use_static", False)
+    gin.bind_parameter("preprocess.vars", VARS)
+
+    def fake_preprocess(*args, **kwargs):
+        preprocess_calls.append(kwargs)
+        source_manifest = (
+            root
+            / f"repetition_{kwargs['repetition_index']}"
+            / f"fold_{kwargs['fold_index']}"
+            / "split_manifest.parquet"
+        )
+        shutil.copyfile(source_manifest, kwargs["split_manifest_path"])
+        return object()
+
+    def fake_train(data, log_dir, source_dir, **kwargs):
+        train_calls.append(Path(source_dir))
+        (log_dir / "test_metrics.json").write_text(json.dumps({"AUC": 0.5, "PR": 0.2}))
+        return 0.0
+
+    monkeypatch.setattr(cross_validation, "preprocess_mixed_frequency_data", fake_preprocess)
+    monkeypatch.setattr(cross_validation, "train_common", fake_train)
+    monkeypatch.setattr(cross_validation, "aggregate_results", lambda *args, **kwargs: None)
+    cross_validation.execute_repeated_cv(
+        target,
+        output,
+        seed=1234,
+        eval_only=True,
+        load_weights=True,
+        source_dir=root,
+        mode=RunMode.classification,
+        cpu=True,
+        paired_fold_eval=True,
+        train_frequency_dirs={"1h": tmp_path / "hirid", "5min": tmp_path / "hirid_5min"},
+        test_frequency="15min",
+        test_frequency_dir=target,
+    )
+    assert len(preprocess_calls) == len(train_calls) == 25
+    assert {call["seed"] for call in preprocess_calls} == {17}
+    assert train_calls[0] == root / "repetition_0" / "fold_0"
+    assert train_calls[-1] == root / "repetition_4" / "fold_4"
+    assert all(call["test_frequency_dir"] == target for call in preprocess_calls)
 
 
 def test_corrupt_or_nonfinite_fold_metrics_are_not_valid(tmp_path):

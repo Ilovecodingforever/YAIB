@@ -18,8 +18,10 @@ from icu_benchmarks.paired_inference import (
     PAIRED_REPETITIONS,
     checkpoint_file,
     fold_result_is_valid,
+    recover_mixed_source_seed,
     source_run_from_dir,
     resolve_gin_value,
+    validate_manifest_reconstruction,
     validate_source_run,
 )
 from icu_benchmarks.run_utils import aggregate_results, log_full_line
@@ -113,7 +115,7 @@ def execute_repeated_cv(
     mixed_frequency = train_frequency_dirs is not None
     if mixed_frequency and (test_frequency is None or test_frequency_dir is None):
         raise ValueError("Mixed-frequency mode requires training frequency directories and one test frequency directory.")
-    if mixed_frequency and test_frequency in train_frequency_dirs:
+    if mixed_frequency and test_frequency in train_frequency_dirs and not paired_fold_eval:
         raise ValueError(f"Test frequency {test_frequency!r} is also configured for training.")
     if train_frequency_dirs is not None and (complete_train or generate_cache or load_cache):
         raise ValueError("Mixed-frequency mode does not support complete training or preprocessing caches yet.")
@@ -133,6 +135,10 @@ def execute_repeated_cv(
             )
             + "\n"
         )
+    source_run = source_run_from_dir(source_dir) if paired_fold_eval else None
+    if paired_fold_eval and mixed_frequency:
+        source_run, recovered_seed = recover_mixed_source_seed(source_dir)
+        seed = recovered_seed
     agg_loss = 0
     seed_everything(seed, reproducible)
     if complete_train:
@@ -154,7 +160,7 @@ def execute_repeated_cv(
 
             paired_source_dir = source_dir
             if paired_fold_eval:
-                paired_source_dir = source_dir.parent.parent / f"repetition_{repetition}" / f"fold_{fold_index}"
+                paired_source_dir = source_run / f"repetition_{repetition}" / f"fold_{fold_index}"
                 checkpoint_file(paired_source_dir)
 
             fold_profiler = RuntimeProfiler(profile_interval_seconds, cuda_enabled=not cpu) if profile else None
@@ -204,8 +210,17 @@ def execute_repeated_cv(
                         label=_query_gin("preprocess.label"),
                         split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
                         include_test_frequency=test_on == "test",
+                        allow_test_frequency_overlap=paired_fold_eval,
                     )
                     target_transform = None
+                    if paired_fold_eval:
+                        validate_manifest_reconstruction(
+                            source_run
+                            / f"repetition_{repetition}"
+                            / f"fold_{fold_index}"
+                            / "split_manifest.parquet",
+                            repetition_fold_dir / "split_manifest.parquet",
+                        )
             except Exception:
                 _finish_fold_profile(fold_profiler, repetition_fold_dir / "profile.json")
                 raise

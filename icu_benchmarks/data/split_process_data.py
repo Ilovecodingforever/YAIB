@@ -315,6 +315,7 @@ def preprocess_mixed_frequency_data(
     label: Optional[str] = None,
     split_manifest_path: Optional[Path | str] = None,
     include_test_frequency: bool = True,
+    allow_test_frequency_overlap: bool = False,
     frequency_data_dirs: Optional[dict[str, Path]] = None,
 ) -> MixedFrequencyData:
     """Preprocess arbitrary training-frequency views and one held-out test view."""
@@ -333,10 +334,17 @@ def preprocess_mixed_frequency_data(
     if test_frequency is None or test_frequency_dir is None:
         raise ValueError("Mixed-frequency preprocessing requires exactly one test frequency and directory.")
     training_frequencies = tuple(train_frequency_dirs)
-    if test_frequency in training_frequencies:
+    if test_frequency in training_frequencies and not allow_test_frequency_overlap:
         raise ValueError(f"Test frequency {test_frequency!r} is also configured for training.")
-    all_frequencies = training_frequencies + (test_frequency,)
-    if len({Path(path).expanduser().resolve() for path in train_frequency_dirs.values()} | {Path(test_frequency_dir).expanduser().resolve()}) != len(all_frequencies):
+    test_view_frequency = test_frequency
+    if test_view_frequency in training_frequencies:
+        test_view_frequency = f"__test__{test_frequency}"
+    all_frequencies = training_frequencies + (test_view_frequency,)
+    training_paths = {Path(path).expanduser().resolve() for path in train_frequency_dirs.values()}
+    test_path = Path(test_frequency_dir).expanduser().resolve()
+    if test_path in training_paths and not allow_test_frequency_overlap:
+        raise ValueError("Mixed-frequency paths must be distinct.")
+    if len(training_paths) != len(training_frequencies):
         raise ValueError("Mixed-frequency paths must be distinct.")
     active_frequencies = all_frequencies if include_test_frequency else training_frequencies
     frequency_codes = {name: index for index, name in enumerate(active_frequencies)}
@@ -361,9 +369,14 @@ def preprocess_mixed_frequency_data(
 
     raw_by_frequency: dict[str, dict[str, pl.DataFrame]] = {}
     outcome_by_frequency: dict[str, pl.DataFrame] = {}
-    frequency_dirs = {**train_frequency_dirs, test_frequency: test_frequency_dir}
+    frequency_dirs = {**train_frequency_dirs, test_view_frequency: test_frequency_dir}
+    loaded_by_path: dict[Path, dict[str, pl.DataFrame]] = {}
     for frequency in active_frequencies:
-        data_dir = Path(frequency_dirs[frequency])
+        data_dir = Path(frequency_dirs[frequency]).expanduser().resolve()
+        if data_dir in loaded_by_path:
+            raw_by_frequency[frequency] = loaded_by_path[data_dir]
+            outcome_by_frequency[frequency] = raw_by_frequency[frequency][DataSegment.outcome]
+            continue
         data = {segment: pl.read_parquet(data_dir / file_names[segment]) for segment in file_names}
         _validate_mixed_outcome(data[DataSegment.outcome], vars, frequency)
         sanitized = check_sanitize_data(data, vars)
@@ -371,6 +384,7 @@ def preprocess_mixed_frequency_data(
             sanitized, vars = modality_selection(sanitized, modality_mapping, selected_modalities, vars)
         raw_by_frequency[frequency] = sanitized
         outcome_by_frequency[frequency] = sanitized[DataSegment.outcome]
+        loaded_by_path[data_dir] = sanitized
 
     group = vars[VarType.group]
     label_name = vars[VarType.label]
@@ -451,8 +465,8 @@ def preprocess_mixed_frequency_data(
         for segment in (DataSegment.dynamic, DataSegment.outcome, DataSegment.static):
             if segment in file_names:
                 combined[DataSplit.test][segment] = _decorate_mixed_frame(
-                    split_by_frequency[test_frequency][DataSplit.test][segment],
-                    test_frequency,
+                    split_by_frequency[test_view_frequency][DataSplit.test][segment],
+                    test_view_frequency,
                     internal_group,
                     frequency_codes,
                     frequency_count,
@@ -469,7 +483,9 @@ def preprocess_mixed_frequency_data(
     processed = preprocessor_instance.apply(combined, internal_vars)
     views: dict[str, dict[str, dict]] = {DataSplit.train: {}, DataSplit.val: {}, DataSplit.test: {}}
     for split in (DataSplit.train, DataSplit.val, DataSplit.test):
-        frequencies_for_output = (test_frequency,) if split == DataSplit.test and include_test_frequency else training_frequencies
+        frequencies_for_output = (
+            (test_view_frequency,) if split == DataSplit.test and include_test_frequency else training_frequencies
+        )
         for frequency in frequencies_for_output:
             view = {}
             for segment in (DataSegment.features, DataSegment.outcome):
@@ -488,6 +504,8 @@ def preprocess_mixed_frequency_data(
 
     if not include_test_frequency:
         views[DataSplit.test] = {frequency: views[DataSplit.val][frequency] for frequency in training_frequencies}
+    elif include_test_frequency and test_view_frequency != test_frequency:
+        views[DataSplit.test] = {test_frequency: views[DataSplit.test].pop(test_view_frequency)}
     return MixedFrequencyData(views=views, test_frequency=test_frequency)
 
 
