@@ -23,6 +23,7 @@ from icu_benchmarks.data.split_process_data import (
 
 
 PAIRED_PROTOCOL = "paired_5x5"
+MIXED_SOURCE_PREPROCESSING_PROTOCOL = "cross_hospital_mixed_source_preprocessing_v1"
 PAIRED_REPETITIONS = 5
 PAIRED_FOLDS = 5
 WEIGHT_FILES = ("model.ckpt", "model-v1.ckpt", "last.ckpt", "model.joblib", "last.joblib")
@@ -182,6 +183,26 @@ def validate_manifest_reconstruction(source_manifest: Path, reconstructed_manife
         raise ValueError(f"Reconstructed split metadata differs from source manifest: {reconstructed_manifest}")
     if source_membership != generated_membership:
         raise ValueError(f"Reconstructed patient partitions differ from source manifest: {reconstructed_manifest}")
+
+
+def validate_target_split_manifest(
+    manifest_path: Path,
+    target_data_dir: Path,
+    *,
+    seed: int,
+    repetition: int,
+    fold: int,
+    file_names: dict[str, str] | None,
+    vars: dict[str, Any],
+) -> None:
+    """Validate a saved target manifest against the canonical YAIB splitter."""
+    manifest_seed, manifest_repetition, manifest_fold, saved_membership = _manifest_membership(Path(manifest_path))
+    if (manifest_seed, manifest_repetition, manifest_fold) != (seed, repetition, fold):
+        raise ValueError(f"Target split manifest metadata changed: {manifest_path}")
+    expected = _split_ids(_outcomes(Path(target_data_dir), file_names, vars), vars, seed, repetition, fold)
+    expected_membership = {(split, stay_id) for split, ids in expected.items() for stay_id in ids}
+    if saved_membership != expected_membership:
+        raise ValueError(f"Target split manifest does not match make_single_split_polars: {manifest_path}")
 
 
 def _outcome_path(data_dir: Path, file_names: dict[str, str] | None) -> Path:
@@ -400,12 +421,17 @@ def _request_metadata(
             {
                 "evaluation_protocol": "cross_hospital_mixed",
                 "cross_hospital_mixed_eval": True,
+                "preprocessing_protocol": MIXED_SOURCE_PREPROCESSING_PROTOCOL,
+                "preprocessing_fit": "source_training_partition_only",
                 "source_hospital": source_hospital,
                 "target_hospital": target_hospital,
                 "target_train_frequency_dirs": {
                     key: str(Path(value).resolve()) for key, value in target_train_frequency_dirs.items()
                 },
                 "target_split_seed": int(target_split_seed),
+                "target_split_protocol": "make_single_split_polars",
+                "target_split_repetitions": PAIRED_REPETITIONS,
+                "target_split_folds": PAIRED_FOLDS,
                 "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
             }
         )
@@ -505,8 +531,16 @@ def validate_cross_hospital_metadata(
     """Validate persisted cross-hospital split identity before resuming a run."""
     metadata_path = Path(run_dir) / "paired_eval_metadata.json"
     metadata = _read_json(metadata_path)
-    if metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+    if metadata.get("evaluation_protocol") not in ("cross_hospital_mixed", MIXED_SOURCE_PREPROCESSING_PROTOCOL):
         raise ValueError(f"Existing paired output is not a cross-hospital mixed evaluation: {run_dir}")
+    if metadata.get("preprocessing_protocol") != MIXED_SOURCE_PREPROCESSING_PROTOCOL:
+        raise ValueError(f"Existing paired output does not use source-only preprocessing: {run_dir}")
+    if metadata.get("preprocessing_fit") != "source_training_partition_only":
+        raise ValueError(f"Existing paired output has an incompatible preprocessing fit policy: {run_dir}")
+    if metadata.get("target_split_protocol") != "make_single_split_polars":
+        raise ValueError(f"Existing paired output has an incompatible target split protocol: {run_dir}")
+    if metadata.get("target_split_repetitions") != PAIRED_REPETITIONS or metadata.get("target_split_folds") != PAIRED_FOLDS:
+        raise ValueError(f"Existing paired output has incompatible target split dimensions: {run_dir}")
     if metadata.get("target_split_seed") != int(target_split_seed):
         raise ValueError(f"Target split seed changed for existing paired output: {run_dir}")
     if metadata.get("target_frequency_view_fingerprint") != target_frequency_view_fingerprint:
@@ -531,11 +565,61 @@ def finalize_cross_hospital_metadata(run_dir: Path, *, target_split_seed: int) -
     """Record target-hospital manifest identities after all folds have materialized."""
     metadata_path = Path(run_dir) / "paired_eval_metadata.json"
     metadata = _read_json(metadata_path)
-    if metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+    if metadata.get("evaluation_protocol") not in ("cross_hospital_mixed", MIXED_SOURCE_PREPROCESSING_PROTOCOL):
         raise ValueError(f"Cannot finalize non-cross-hospital paired output: {run_dir}")
+    if metadata.get("preprocessing_protocol") != MIXED_SOURCE_PREPROCESSING_PROTOCOL:
+        raise ValueError(f"Cannot finalize target-fitted cross-hospital output: {run_dir}")
     metadata["target_split_manifests"] = _target_split_manifest_metadata(run_dir, target_split_seed)
     metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
     return metadata
+
+
+def mixed_preprocessing_fold_is_valid(
+    fold_dir: Path,
+    source_run: Path,
+    repetition: int,
+    fold: int,
+    source_input_fingerprint: str | None = None,
+) -> bool:
+    """Check source-only preprocessing provenance before reusing a fold result."""
+    path = Path(fold_dir) / "mixed_preprocessing.json"
+    source_manifest = Path(source_run) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+    if not path.is_file() or not source_manifest.is_file():
+        return False
+    try:
+        metadata = _read_json(path)
+        return (
+            metadata.get("protocol") == MIXED_SOURCE_PREPROCESSING_PROTOCOL
+            and metadata.get("source_training_run") == str(Path(source_run).resolve())
+            and metadata.get("source_fold") == f"repetition_{repetition}/fold_{fold}"
+            and metadata.get("source_manifest") == str(source_manifest.resolve())
+            and metadata.get("source_manifest_sha256") == hashlib.sha256(source_manifest.read_bytes()).hexdigest()
+            and metadata.get("fit_splits") == ["train"]
+            and metadata.get("target_data_used_for_fit") is False
+            and isinstance(metadata.get("recipe_sha256"), str)
+            and len(metadata["recipe_sha256"]) == 64
+            and (
+                source_input_fingerprint is None
+                or metadata.get("source_input_fingerprint") == source_input_fingerprint
+            )
+        )
+    except (OSError, TypeError, ValueError, KeyError):
+        return False
+
+
+def source_preprocessing_input_fingerprint(
+    frequency_dirs: dict[str, Path], file_names: dict[str, str]
+) -> str:
+    """Identify source processed inputs used to reconstruct historical recipes."""
+    digest = hashlib.sha256()
+    for frequency, directory in sorted(frequency_dirs.items()):
+        for segment, filename in sorted(file_names.items()):
+            path = Path(directory) / filename
+            if not path.is_file():
+                raise ValueError(f"Missing source preprocessing input: {path}")
+            digest.update(f"{frequency}:{segment}:{path.resolve()}\n".encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def _expected_fold_keys() -> set[tuple[int, int]]:

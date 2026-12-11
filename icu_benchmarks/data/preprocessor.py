@@ -101,11 +101,15 @@ class PolarsClassificationPreprocessor(Preprocessor):
             vars_to_exclude=vars_to_exclude,
         )
         self.imputation_model = None
+        self._static_recipe = None
+        self._dynamic_recipe = None
 
     def apply(
         self,
         data: dict[str, dict[str, pl.DataFrame]],
         vars: dict[str, Union[str, list[str]]],
+        *,
+        fit: bool = True,
     ) -> dict[str, dict[str, pl.DataFrame]]:
         """
         Args:
@@ -121,14 +125,14 @@ class PolarsClassificationPreprocessor(Preprocessor):
             and len(vars[DataSegment.static]) > 0
         ):
             logging.info("Preprocessing static features.")
-            data = self._process_static(data, vars)
+            data = self._process_static(data, vars, fit=fit)
         else:
             self.use_static_features = False
 
         if all(DataSegment.dynamic in value for value in data.values()):
             logging.info("Preprocessing dynamic features.")
             logging.info(data.keys())
-            data = self._process_dynamic(data, vars)
+            data = self._process_dynamic(data, vars, fit=fit)
             if self.use_static_features:
                 # Join static and dynamic data.
                 data[DataSplit.train][DataSegment.dynamic] = data[DataSplit.train][DataSegment.dynamic].join(
@@ -178,41 +182,61 @@ class PolarsClassificationPreprocessor(Preprocessor):
         logging.info(f"Generate features: {self.generate_features}")
         return data
 
+    def apply_fitted(
+        self,
+        data: dict[str, dict[str, pl.DataFrame]],
+        vars: dict[str, Union[str, list[str]]],
+    ) -> dict[str, dict[str, pl.DataFrame]]:
+        """Apply recipes fitted on another cohort without refitting them."""
+        if self._static_recipe is None and self._dynamic_recipe is None:
+            raise ValueError("No fitted preprocessing recipes are available.")
+        return self.apply(data, vars, fit=False)
+
     def _process_static(
         self,
         data: dict[str, dict[str, pl.DataFrame]],
         vars: dict[str, Union[str, list[str]]],
+        *,
+        fit: bool = True,
     ):
-        sta_rec = Recipe(data[DataSplit.train][DataSegment.static], [], vars[DataSegment.static])
-        sta_rec.add_step(
-            StepSklearn(
-                MissingIndicator(features="all"),
-                sel=all_of(vars[DataSegment.static]),
-                in_place=False,
-            )
-        )
-        if self.scaling:
-            sta_rec.add_step(StepScale())
-        sta_rec.add_step(StepImputeFill(sel=all_numeric_predictors(), strategy="zero"))
-        types = ["String", "Object", "Categorical"]
-        sel = has_type(types)
-        if len(sel(sta_rec.data)) > 0:
-            # Polars nulls in string columns reach sklearn as None, not NaN
+        if fit:
+            sta_rec = Recipe(data[DataSplit.train][DataSegment.static], [], vars[DataSegment.static])
             sta_rec.add_step(
                 StepSklearn(
-                    SimpleImputer(missing_values=None, strategy="most_frequent"),
-                    sel=has_type(types),
+                    MissingIndicator(features="all"),
+                    sel=all_of(vars[DataSegment.static]),
+                    in_place=False,
                 )
             )
-            # Categories not seen in the train split get code -1 instead of failing on val/test
-            sta_rec.add_step(
-                StepSklearn(
-                    OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1, dtype=int),
-                    sel=has_type(types),
+            if self.scaling:
+                sta_rec.add_step(StepScale())
+            sta_rec.add_step(StepImputeFill(sel=all_numeric_predictors(), strategy="zero"))
+            types = ["String", "Object", "Categorical"]
+            sel = has_type(types)
+            if len(sel(sta_rec.data)) > 0:
+                # Polars nulls in string columns reach sklearn as None, not NaN
+                sta_rec.add_step(
+                    StepSklearn(
+                        SimpleImputer(missing_values=None, strategy="most_frequent"),
+                        sel=has_type(types),
+                    )
                 )
-            )
-
-        data = apply_recipe_to_splits(sta_rec, data, DataSegment.static, self.save_cache, self.load_cache)
+                # Categories not seen in the train split get code -1 instead of failing on val/test
+                sta_rec.add_step(
+                    StepSklearn(
+                        OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1, dtype=int),
+                        sel=has_type(types),
+                    )
+                )
+            data = apply_recipe_to_splits(sta_rec, data, DataSegment.static, self.save_cache, self.load_cache)
+            if isinstance(self.load_cache, (str, Path)):
+                sta_rec = restore_recipe(Path(str(self.load_cache) + f"_{DataSegment.static}"))
+            self._static_recipe = sta_rec
+        else:
+            if self._static_recipe is None:
+                raise ValueError("Static preprocessing recipe was not fitted.")
+            for split in (DataSplit.train, DataSplit.val, DataSplit.test):
+                data[split][DataSegment.static] = self._static_recipe.bake(data[split][DataSegment.static])
 
         return data
 
@@ -237,6 +261,8 @@ class PolarsClassificationPreprocessor(Preprocessor):
         self,
         data: dict[str, dict[str, pl.DataFrame]],
         vars: dict[str, Union[str, list[str]]],
+        *,
+        fit: bool = True,
     ):
         # Polars treats NaN as a value; make it missing so the indicators, counts and fills see it
         for split in data:
@@ -251,43 +277,52 @@ class PolarsClassificationPreprocessor(Preprocessor):
                 data[split][DataSegment.dynamic] = data[split][DataSegment.dynamic].with_columns(
                     pl.col(vars["SEQUENCE"]).rank("ordinal").over(group).alias("counter")
                 )
-        dyn_rec = Recipe(
-            data[DataSplit.train][DataSegment.dynamic],
-            [],
-            vars[DataSegment.dynamic],
-            vars["GROUP"],
-            vars["SEQUENCE"],
-        )
-        if self.scaling:
-            dyn_rec.add_step(StepScale())
-
-        vars_to_apply: Union[str, list[str]]
-        if self.vars_to_exclude is not None:
-            # Exclude vars_to_exclude from missing indicator/ feature generation
-            vars_to_apply = list(set(vars[DataSegment.dynamic]) - set(self.vars_to_exclude))
-        else:
-            vars_to_apply = vars[DataSegment.dynamic]
-        dyn_rec.add_step(
-            StepSklearn(
-                MissingIndicator(features="all"),
-                sel=all_of(vars_to_apply),
-                in_place=False,
+        if fit:
+            dyn_rec = Recipe(
+                data[DataSplit.train][DataSegment.dynamic],
+                [],
+                vars[DataSegment.dynamic],
+                vars["GROUP"],
+                vars["SEQUENCE"],
             )
-        )
-        if self.generate_features:
-            # Count real measurements: after the fills below every variable would count every hour.
-            dyn_rec.add_step(StepHistorical(sel=all_of(vars_to_apply), fun=Accumulator.COUNT, suffix="count_hist"))
-        if self.imputation_model is not None:
-            # After the missing indicators and counts, so that they reflect only real measurements
-            dyn_rec.add_step(StepImputeModel(model=self.model_impute, sel=all_of(vars[DataSegment.dynamic])))
-        dyn_rec.add_step(StepImputeFill(strategy="forward"))
-        dyn_rec.add_step(StepImputeFill(strategy="zero"))
-        if self.generate_features:
-            dyn_rec = self._dynamic_feature_generation(dyn_rec, all_of(vars_to_apply))
             if self.scaling:
-                # min/max/mean are computed on scaled values; the counts and the counter are not
-                dyn_rec.add_step(StepScale(sel=all_of([f"{v}count_hist" for v in vars_to_apply] + ["counter"])))
-        data = apply_recipe_to_splits(dyn_rec, data, DataSegment.dynamic, self.save_cache, self.load_cache)
+                dyn_rec.add_step(StepScale())
+
+            vars_to_apply: Union[str, list[str]]
+            if self.vars_to_exclude is not None:
+                # Exclude vars_to_exclude from missing indicator/ feature generation
+                vars_to_apply = list(set(vars[DataSegment.dynamic]) - set(self.vars_to_exclude))
+            else:
+                vars_to_apply = vars[DataSegment.dynamic]
+            dyn_rec.add_step(
+                StepSklearn(
+                    MissingIndicator(features="all"),
+                    sel=all_of(vars_to_apply),
+                    in_place=False,
+                )
+            )
+            if self.generate_features:
+                # Count real measurements: after the fills below every variable would count every hour.
+                dyn_rec.add_step(StepHistorical(sel=all_of(vars_to_apply), fun=Accumulator.COUNT, suffix="count_hist"))
+            if self.imputation_model is not None:
+                # After the missing indicators and counts, so that they reflect only real measurements
+                dyn_rec.add_step(StepImputeModel(model=self.model_impute, sel=all_of(vars[DataSegment.dynamic])))
+            dyn_rec.add_step(StepImputeFill(strategy="forward"))
+            dyn_rec.add_step(StepImputeFill(strategy="zero"))
+            if self.generate_features:
+                dyn_rec = self._dynamic_feature_generation(dyn_rec, all_of(vars_to_apply))
+                if self.scaling:
+                    # min/max/mean are computed on scaled values; the counts and the counter are not
+                    dyn_rec.add_step(StepScale(sel=all_of([f"{v}count_hist" for v in vars_to_apply] + ["counter"])))
+            data = apply_recipe_to_splits(dyn_rec, data, DataSegment.dynamic, self.save_cache, self.load_cache)
+            if isinstance(self.load_cache, (str, Path)):
+                dyn_rec = restore_recipe(Path(str(self.load_cache) + f"_{DataSegment.dynamic}"))
+            self._dynamic_recipe = dyn_rec
+        else:
+            if self._dynamic_recipe is None:
+                raise ValueError("Dynamic preprocessing recipe was not fitted.")
+            for split in (DataSplit.train, DataSplit.val, DataSplit.test):
+                data[split][DataSegment.dynamic] = self._dynamic_recipe.bake(data[split][DataSegment.dynamic])
         return data
 
     def _dynamic_feature_generation(self, data, dynamic_vars):

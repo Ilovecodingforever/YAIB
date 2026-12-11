@@ -24,10 +24,28 @@ all 25 fold files are already valid but an aggregate is missing or stale, a
 resume regenerates the aggregates without rerunning those folds. A provenance
 mismatch is an error rather than an opportunity to mix results.
 
-Paired mode keeps YAIB's current preprocessing. In particular, preprocessing
-statistics may be fitted using the target training subset during inference;
-this protocol fixes checkpoint-to-test-partition pairing, not source-scaler
-reuse.
+Within-hospital paired evaluation keeps the original manifest-based
+preprocessing. Cross-hospital mixed-frequency evaluation uses
+`cross_hospital_mixed_source_preprocessing_v1`: for every source checkpoint,
+the existing source training-frequency views are split with that checkpoint's
+saved source manifest, and the existing YAIB recipes are fitted only on the
+source training partition. The fitted recipes are then baked onto all target
+frequency views. Target train, validation, and test rows never fit or refit
+scalers, imputers, missingness indicators, feature generation, or GRU-D
+statistics.
+
+Historical source runs without serialized recipe caches are reconstructed from
+their saved source manifests, source training-frequency processed views, and
+the original preprocessing configuration. If those inputs are unavailable or
+inconsistent, evaluation fails rather than fitting on target data. GRU-D
+reference means are read from the source checkpoint's saved
+`grud_reference_means` state; a legacy checkpoint without those means is
+rejected for source-only cross-hospital evaluation.
+
+The previous target-fitted cross-hospital implementation used a different
+protocol and is not resumable as a corrected run. Corrected outputs carry the
+explicit preprocessing protocol identifier and must use a new output location
+or be regenerated after an incompatibility error.
 
 The source seed is not present in the current saved Gin or Lightning metadata.
 Provide the seed assertion explicitly with both `--seed` and
@@ -96,4 +114,29 @@ Repeated cross-validation allows us to characterize performance variability acro
 Therefore, comparisons between single-frequency and mixed-frequency training should distinguish verified fold-paired evaluations from comparisons based only on aggregate metrics.
 
 The evaluation protocol should record the source seed, target split configuration, target cohort identity, and, where available, target split manifests or fingerprints to support reproducibility and comparison with historical experiments.
+
+The 25 evaluations remain correlated: the five folds within each repetition
+share an outer test partition. Fold-paired comparisons are legitimate only
+when source checkpoint, target cohort, split seed, repetition/fold, and
+preprocessing protocol all match. Historical single-frequency transfer
+outputs are not silently rewritten; if they used target-fitted preprocessing,
+they require a separately versioned rerun for a strict source-only
+comparison.
+
+### Source-only cross-hospital commands
+
+The mixed runner remains within-hospital-only unless `TARGET_HOSPITALS` is set.
+For HiRID to MIMIC-IV:
+
+```bash
+CPU=1 DRY_RUN=0 HOSPITALS=hirid TARGET_HOSPITALS=miiv \
+  MODELS="LSTM GRUD" bash ./run_remaining_yaib_mixed_inference_conda.sh
+```
+
+For MIMIC-IV to HiRID:
+
+```bash
+CPU=1 DRY_RUN=0 HOSPITALS=miiv TARGET_HOSPITALS=hirid \
+  MODELS="LSTM GRUD" bash ./run_remaining_yaib_mixed_inference_conda.sh
+```
 

@@ -1,3 +1,5 @@
+import hashlib
+import ast
 import json
 import logging
 from datetime import datetime
@@ -8,7 +10,12 @@ import gin
 from pytorch_lightning import seed_everything
 
 from icu_benchmarks.constants import RunMode
-from icu_benchmarks.data.split_process_data import preprocess_data, preprocess_mixed_frequency_data
+from icu_benchmarks.data.split_process_data import (
+    fitted_preprocessor_fingerprint,
+    preprocess_data,
+    preprocess_mixed_frequency_data,
+    preprocess_mixed_frequency_data_source_only,
+)
 from icu_benchmarks.data.target_transform import TargetTransform
 from icu_benchmarks.models.train import train_common
 from icu_benchmarks.models.utils import JsonResultLoggingEncoder
@@ -18,14 +25,41 @@ from icu_benchmarks.paired_inference import (
     PAIRED_REPETITIONS,
     checkpoint_file,
     fold_result_is_valid,
+    mixed_preprocessing_fold_is_valid,
     source_run_from_dir,
     resolve_gin_value,
     validate_manifest_data_paths,
     validate_mixed_source_manifests,
+    source_preprocessing_input_fingerprint,
+    validate_target_split_manifest,
     validate_source_run,
 )
 from icu_benchmarks.run_utils import aggregate_results, log_full_line
 from icu_benchmarks.wandb_utils import wandb_log
+
+
+def _source_mixed_frequency_dirs(source_run: Path) -> dict[str, Path] | None:
+    """Recover source assignments for direct API callers that omit the new argument."""
+    metadata_path = Path(source_run) / "mixed_frequency.json"
+    if metadata_path.is_file():
+        try:
+            values = json.loads(metadata_path.read_text()).get("train_frequency_dirs")
+            if isinstance(values, dict):
+                return {key: Path(value) for key, value in values.items()}
+        except (OSError, TypeError, ValueError):
+            pass
+    config_path = Path(source_run) / "repetition_0" / "fold_0" / "train_config.gin"
+    if not config_path.is_file():
+        return None
+    for line in config_path.read_text().splitlines():
+        if line.strip().startswith("execute_repeated_cv.train_frequency_dirs"):
+            try:
+                values = ast.literal_eval(line.split("=", 1)[1].strip())
+                if isinstance(values, dict):
+                    return {key: Path(value) for key, value in values.items()}
+            except (SyntaxError, ValueError, TypeError):
+                return None
+    return None
 
 
 @gin.configurable
@@ -55,6 +89,7 @@ def execute_repeated_cv(
     paired_fold_eval: bool = False,
     cross_hospital_mixed_eval: bool = False,
     target_split_seed: Optional[int] = None,
+    source_train_frequency_dirs: Optional[dict[str, Path]] = None,
     train_frequency_dirs: Optional[dict[str, Path]] = None,
     test_frequency: Optional[str] = None,
     test_frequency_dir: Optional[Path] = None,
@@ -138,6 +173,8 @@ def execute_repeated_cv(
             mixed_metadata.update(
                 {
                     "cross_hospital_mixed_eval": True,
+                    "evaluation_protocol": "cross_hospital_mixed_source_preprocessing_v1",
+                    "preprocessing_fit": "source_training_partition_only",
                     "target_split_seed": target_split_seed,
                 }
             )
@@ -146,6 +183,16 @@ def execute_repeated_cv(
             + "\n"
         )
     source_run = source_run_from_dir(source_dir) if paired_fold_eval else None
+    if cross_hospital_mixed_eval and source_train_frequency_dirs is None:
+        source_train_frequency_dirs = _source_mixed_frequency_dirs(source_run)
+    source_input_fingerprint = None
+    if cross_hospital_mixed_eval:
+        if source_train_frequency_dirs is None:
+            raise ValueError("Cross-hospital mixed evaluation requires source training-frequency directories.")
+        source_input_fingerprint = source_preprocessing_input_fingerprint(
+            source_train_frequency_dirs,
+            resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+        )
     if paired_fold_eval and mixed_frequency and not cross_hospital_mixed_eval:
         validate_mixed_source_manifests(source_dir)
         validate_manifest_data_paths(
@@ -169,8 +216,27 @@ def execute_repeated_cv(
         for fold_index in range(cv_folds_to_train):
             repetition_fold_dir = log_dir / f"repetition_{repetition}" / f"fold_{fold_index}"
             if paired_fold_eval and fold_result_is_valid(repetition_fold_dir):
-                logging.info(f"Skipping completed paired fold {repetition}/" f"{fold_index}.")
-                continue
+                fold_is_compatible = not cross_hospital_mixed_eval or mixed_preprocessing_fold_is_valid(
+                    repetition_fold_dir,
+                    source_run,
+                    repetition,
+                    fold_index,
+                    source_input_fingerprint,
+                )
+                if fold_is_compatible and cross_hospital_mixed_eval:
+                    target_manifest = repetition_fold_dir / "split_manifest.parquet"
+                    validate_target_split_manifest(
+                        target_manifest,
+                        test_frequency_dir,
+                        seed=target_split_seed,
+                        repetition=repetition,
+                        fold=fold_index,
+                        file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                        vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                    )
+                if fold_is_compatible:
+                    logging.info(f"Skipping completed paired fold {repetition}/" f"{fold_index}.")
+                    continue
             repetition_fold_dir.mkdir(parents=True, exist_ok=True)
 
             paired_source_dir = source_dir
@@ -205,45 +271,104 @@ def execute_repeated_cv(
                 else:
                     if mode != RunMode.classification:
                         raise ValueError("Mixed-frequency mode currently supports classification only.")
-                    # Cross-hospital mixed evaluation reconstructs target splits
-                    # with the source manifest seed; `seed` remains the
-                    # evaluation RNG used by the model code.
-                    # `train_frequency_dirs` are target-hospital views here:
-                    # preprocessing statistics are fitted from their target
-                    # train/validation partitions only, then applied to the
-                    # target test-frequency view.
-                    data = preprocess_mixed_frequency_data(
-                        train_frequency_dirs,
-                        test_frequency=test_frequency,
-                        test_frequency_dir=test_frequency_dir,
-                        file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
-                        preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
-                        use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
-                        vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
-                        modality_mapping=_query_gin("preprocess.modality_mapping", {}),
-                        selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
-                        seed=target_split_seed if cross_hospital_mixed_eval else seed,
-                        debug=debug,
-                        cv_repetitions=cv_repetitions,
-                        repetition_index=repetition,
-                        train_size=train_size,
-                        cv_folds=cv_folds,
-                        fold_index=fold_index,
-                        label=_query_gin("preprocess.label"),
-                        split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
-                        include_test_frequency=test_on == "test",
-                        allow_test_frequency_overlap=paired_fold_eval,
-                        source_split_manifest_path=(
+                    preprocessing_fingerprint = None
+                    if cross_hospital_mixed_eval:
+                        if source_train_frequency_dirs is None:
+                            raise ValueError(
+                                "Cross-hospital mixed evaluation requires source training-frequency directories."
+                            )
+                        source_manifest = (
                             source_run
                             / f"repetition_{repetition}"
                             / f"fold_{fold_index}"
                             / "split_manifest.parquet"
-                            if paired_fold_eval and not cross_hospital_mixed_eval
-                            else repetition_fold_dir / "split_manifest.parquet"
-                            if paired_fold_eval and cross_hospital_mixed_eval and (repetition_fold_dir / "split_manifest.parquet").is_file()
-                            else None
-                        ),
-                    )
+                        )
+                        target_manifest = repetition_fold_dir / "split_manifest.parquet"
+                        if target_manifest.is_file():
+                            validate_target_split_manifest(
+                                target_manifest,
+                                test_frequency_dir,
+                                seed=target_split_seed,
+                                repetition=repetition,
+                                fold=fold_index,
+                                file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                                vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                            )
+                        data, fitted_preprocessor = preprocess_mixed_frequency_data_source_only(
+                            source_train_frequency_dirs,
+                            train_frequency_dirs,
+                            target_test_frequency=test_frequency,
+                            target_test_frequency_dir=test_frequency_dir,
+                            source_split_manifest_path=source_manifest,
+                            target_split_manifest_path=target_manifest,
+                            target_existing_split_manifest_path=target_manifest if target_manifest.is_file() else None,
+                            file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                            preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
+                            use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
+                            vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                            modality_mapping=_query_gin("preprocess.modality_mapping", {}),
+                            selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
+                            target_split_seed=target_split_seed,
+                            debug=debug,
+                            cv_repetitions=cv_repetitions,
+                            repetition_index=repetition,
+                            train_size=train_size,
+                            cv_folds=cv_folds,
+                            fold_index=fold_index,
+                            label=_query_gin("preprocess.label"),
+                            preprocess_function=preprocess_mixed_frequency_data,
+                        )
+                        preprocessing_fingerprint = fitted_preprocessor_fingerprint(fitted_preprocessor)
+                    else:
+                        data = preprocess_mixed_frequency_data(
+                            train_frequency_dirs,
+                            test_frequency=test_frequency,
+                            test_frequency_dir=test_frequency_dir,
+                            file_names=resolve_gin_value(gin.query_parameter("preprocess.file_names")),
+                            preprocessor=resolve_gin_value(gin.query_parameter("preprocess.preprocessor")),
+                            use_static=resolve_gin_value(gin.query_parameter("preprocess.use_static")),
+                            vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
+                            modality_mapping=_query_gin("preprocess.modality_mapping", {}),
+                            selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
+                            seed=seed,
+                            debug=debug,
+                            cv_repetitions=cv_repetitions,
+                            repetition_index=repetition,
+                            train_size=train_size,
+                            cv_folds=cv_folds,
+                            fold_index=fold_index,
+                            label=_query_gin("preprocess.label"),
+                            split_manifest_path=repetition_fold_dir / "split_manifest.parquet",
+                            include_test_frequency=test_on == "test",
+                            allow_test_frequency_overlap=paired_fold_eval,
+                            source_split_manifest_path=(
+                                source_run
+                                / f"repetition_{repetition}"
+                                / f"fold_{fold_index}"
+                                / "split_manifest.parquet"
+                                if paired_fold_eval
+                                else None
+                            ),
+                        )
+                    if cross_hospital_mixed_eval:
+                        (repetition_fold_dir / "mixed_preprocessing.json").write_text(
+                            json.dumps(
+                                {
+                                    "protocol": "cross_hospital_mixed_source_preprocessing_v1",
+                                    "source_training_run": str(source_run.resolve()),
+                                    "source_fold": f"repetition_{repetition}/fold_{fold_index}",
+                                    "source_manifest": str(source_manifest.resolve()),
+                                    "source_manifest_sha256": hashlib.sha256(source_manifest.read_bytes()).hexdigest(),
+                                    "source_input_fingerprint": source_input_fingerprint,
+                                    "recipe_sha256": preprocessing_fingerprint,
+                                    "fit_splits": ["train"],
+                                    "target_data_used_for_fit": False,
+                                },
+                                indent=2,
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
                     target_transform = None
             except Exception:
                 _finish_fold_profile(fold_profiler, repetition_fold_dir / "profile.json")

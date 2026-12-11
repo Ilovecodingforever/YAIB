@@ -30,10 +30,17 @@ from icu_benchmarks.data.mixed_frequency import (
 )
 from icu_benchmarks.data.preprocessor import PolarsClassificationPreprocessor
 import icu_benchmarks.data.split_process_data as split_process_data_module
-from icu_benchmarks.data.split_process_data import make_manifest_split_polars, make_single_split_polars, preprocess_mixed_frequency_data
+from icu_benchmarks.data.split_process_data import (
+    fitted_preprocessor_fingerprint,
+    make_manifest_split_polars,
+    make_single_split_polars,
+    preprocess_mixed_frequency_data,
+    preprocess_mixed_frequency_data_source_only,
+)
 from icu_benchmarks.models.dl_models.rnn import LSTMNet
 from icu_benchmarks.models.dl_models.grud import GRUDNet
 from icu_benchmarks.models.train import train_common
+from icu_benchmarks.models.train import _source_grud_reference_means
 from icu_benchmarks.run_utils import parse_args
 
 
@@ -91,6 +98,81 @@ def preprocess(tmp_path: Path, *, include_test_frequency=True, manifest=None, tr
         split_manifest_path=manifest,
         include_test_frequency=include_test_frequency,
     )
+
+
+def test_cross_hospital_preprocessing_is_source_only_and_target_ids_may_differ(tmp_path):
+    source_dirs = {"1h": tmp_path / "hirid", "5min": tmp_path / "hirid_5min"}
+    target_dirs = {"1h": tmp_path / "miiv", "5min": tmp_path / "miiv_5min"}
+    source_ids = range(12)
+    target_ids = range(100, 112)
+    for path in source_dirs.values():
+        write_view(path, source_ids)
+    for path in target_dirs.values():
+        write_view(path, target_ids, test_value=10_000.0)
+    target_test = tmp_path / "miiv_15min"
+    write_view(target_test, target_ids, test_value=10_000.0)
+
+    source_split = make_single_split_polars(
+        {Segment.outcome: pl.read_parquet(source_dirs["1h"] / "outc.parquet")},
+        VARS,
+        5,
+        0,
+        5,
+        0,
+        seed=17,
+    )
+    source_manifest = tmp_path / "source_manifest.parquet"
+    pl.DataFrame(
+        [
+            {"seed": 17, "repetition": 0, "fold": 0, "split": split, "stay_id": stay_id}
+            for split in ("train", "val", "test")
+            for stay_id in source_split[split][Segment.outcome]["stay_id"].to_list()
+        ]
+    ).write_parquet(source_manifest)
+
+    first, first_preprocessor = preprocess_mixed_frequency_data_source_only(
+        source_dirs,
+        target_dirs,
+        target_test_frequency="15min",
+        target_test_frequency_dir=target_test,
+        source_split_manifest_path=source_manifest,
+        target_split_manifest_path=tmp_path / "target_manifest.parquet",
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        target_split_seed=19,
+    )
+    source_fingerprint = fitted_preprocessor_fingerprint(first_preprocessor)
+
+    for path in target_dirs.values():
+        write_view(path, target_ids, test_value=-10_000.0)
+    write_view(target_test, target_ids, test_value=-10_000.0)
+    second, second_preprocessor = preprocess_mixed_frequency_data_source_only(
+        source_dirs,
+        target_dirs,
+        target_test_frequency="15min",
+        target_test_frequency_dir=target_test,
+        source_split_manifest_path=source_manifest,
+        target_split_manifest_path=tmp_path / "target_manifest_2.parquet",
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        target_split_seed=19,
+    )
+
+    assert fitted_preprocessor_fingerprint(second_preprocessor) == source_fingerprint
+    assert set(first.test["15min"][Segment.outcome]["stay_id"]).issubset(set(target_ids))
+    assert not first.test["15min"][Segment.features].equals(second.test["15min"][Segment.features])
+
+
+def test_grud_evaluation_recovers_reference_means_from_source_checkpoint(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    expected = torch.tensor([1.25, -3.5])
+    torch.save({"grud_reference_means": expected}, source / "model.ckpt")
+    np.testing.assert_allclose(_source_grud_reference_means(source), expected.numpy())
 
 
 def test_cli_parses_mixed_frequency_assignments(tmp_path):

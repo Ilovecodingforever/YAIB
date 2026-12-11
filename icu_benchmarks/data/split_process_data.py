@@ -319,6 +319,8 @@ def preprocess_mixed_frequency_data(
     allow_test_frequency_overlap: bool = False,
     source_split_manifest_path: Optional[Path | str] = None,
     frequency_data_dirs: Optional[dict[str, Path]] = None,
+    preprocessor_instance: Optional[PolarsClassificationPreprocessor] = None,
+    fit_preprocessor: bool = True,
 ) -> MixedFrequencyData:
     """Preprocess arbitrary training-frequency views and one held-out test view."""
     if train_frequency_dirs is None and frequency_data_dirs is not None:
@@ -494,8 +496,13 @@ def preprocess_mixed_frequency_data(
         combined[DataSplit.test] = copy.deepcopy(combined[DataSplit.val])
 
     internal_vars[VarType.group] = internal_group
-    preprocessor_instance = preprocessor(use_static_features=use_static)
-    processed = preprocessor_instance.apply(combined, internal_vars)
+    if preprocessor_instance is None:
+        preprocessor_instance = preprocessor(use_static_features=use_static)
+    processed = (
+        preprocessor_instance.apply(combined, internal_vars)
+        if fit_preprocessor
+        else preprocessor_instance.apply_fitted(combined, internal_vars)
+    )
     views: dict[str, dict[str, dict]] = {DataSplit.train: {}, DataSplit.val: {}, DataSplit.test: {}}
     for split in (DataSplit.train, DataSplit.val, DataSplit.test):
         frequencies_for_output = (
@@ -522,6 +529,107 @@ def preprocess_mixed_frequency_data(
     elif include_test_frequency and test_view_frequency != test_frequency:
         views[DataSplit.test] = {test_frequency: views[DataSplit.test].pop(test_view_frequency)}
     return MixedFrequencyData(views=views, test_frequency=test_frequency)
+
+
+def preprocess_mixed_frequency_data_source_only(
+    source_train_frequency_dirs: dict[str, Path],
+    target_train_frequency_dirs: dict[str, Path],
+    *,
+    target_test_frequency: str,
+    target_test_frequency_dir: Path,
+    source_split_manifest_path: Path | str,
+    target_split_manifest_path: Path | str,
+    target_existing_split_manifest_path: Path | str | None = None,
+    file_names: dict[str, str],
+    preprocessor: type[PolarsClassificationPreprocessor],
+    use_static: bool,
+    vars: dict[str, str | list[str]],
+    modality_mapping: Optional[dict[str, list[str]]] = None,
+    selected_modalities: Optional[list[str]] = None,
+    target_split_seed: int = 42,
+    cv_repetitions: int = 5,
+    repetition_index: int = 0,
+    cv_folds: int = 5,
+    fold_index: int = 0,
+    train_size: Optional[float] = None,
+    debug: bool = False,
+    label: Optional[str] = None,
+    preprocess_function=preprocess_mixed_frequency_data,
+) -> tuple[MixedFrequencyData, Preprocessor]:
+    """Fit mixed preprocessing on a source fold and bake it onto target views.
+
+    The source call deliberately uses only the two source training-frequency
+    views and the saved source manifest. The target call only bakes the fitted
+    recipes; its train/validation rows are never used to fit statistics.
+    """
+    if set(source_train_frequency_dirs) != set(target_train_frequency_dirs):
+        raise ValueError("Source and target mixed-frequency assignments must use the same frequency keys.")
+    source_frequency = next(iter(source_train_frequency_dirs))
+    fitted = preprocessor(use_static_features=use_static)
+    preprocess_function(
+        source_train_frequency_dirs,
+        test_frequency=source_frequency,
+        test_frequency_dir=source_train_frequency_dirs[source_frequency],
+        file_names=file_names,
+        preprocessor=preprocessor,
+        preprocessor_instance=fitted,
+        fit_preprocessor=True,
+        use_static=use_static,
+        vars=vars,
+        modality_mapping=modality_mapping,
+        selected_modalities=selected_modalities,
+        seed=target_split_seed,
+        cv_repetitions=cv_repetitions,
+        repetition_index=repetition_index,
+        cv_folds=cv_folds,
+        fold_index=fold_index,
+        train_size=train_size,
+        debug=debug,
+        label=label,
+        include_test_frequency=False,
+        allow_test_frequency_overlap=True,
+        split_manifest_path=source_split_manifest_path,
+        source_split_manifest_path=source_split_manifest_path,
+    )
+    target = preprocess_function(
+        target_train_frequency_dirs,
+        test_frequency=target_test_frequency,
+        test_frequency_dir=target_test_frequency_dir,
+        file_names=file_names,
+        preprocessor=preprocessor,
+        preprocessor_instance=fitted,
+        fit_preprocessor=False,
+        use_static=use_static,
+        vars=vars,
+        modality_mapping=modality_mapping,
+        selected_modalities=selected_modalities,
+        seed=target_split_seed,
+        cv_repetitions=cv_repetitions,
+        repetition_index=repetition_index,
+        cv_folds=cv_folds,
+        fold_index=fold_index,
+        train_size=train_size,
+        debug=debug,
+        label=label,
+        split_manifest_path=target_split_manifest_path,
+        include_test_frequency=True,
+        allow_test_frequency_overlap=False,
+        source_split_manifest_path=target_existing_split_manifest_path,
+    )
+    return target, fitted
+
+
+def fitted_preprocessor_fingerprint(preprocessor_instance: Preprocessor) -> str:
+    """Return a stable identity for the fitted recipe state, without raw rows."""
+    payload = {}
+    for name in ("_static_recipe", "_dynamic_recipe"):
+        recipe = getattr(preprocessor_instance, name, None)
+        if recipe is None:
+            continue
+        cached = copy.deepcopy(recipe)
+        cached.cache()
+        payload[name] = pickle.dumps(cached, pickle.HIGHEST_PROTOCOL)
+    return hashlib.sha256(pickle.dumps(payload, pickle.HIGHEST_PROTOCOL)).hexdigest()
 
 
 def _validate_mixed_outcome(outcome: pl.DataFrame, vars: dict, frequency: str) -> None:

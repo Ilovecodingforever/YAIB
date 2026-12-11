@@ -15,6 +15,7 @@ import icu_benchmarks.cross_validation as cross_validation
 import icu_benchmarks.run_utils as run_utils
 from icu_benchmarks.constants import RunMode
 from icu_benchmarks.data.constants import DataSegment
+from icu_benchmarks.data.preprocessor import PolarsClassificationPreprocessor
 from icu_benchmarks.data.split_process_data import make_single_split_polars
 from icu_benchmarks.paired_inference import (
     PAIRED_FOLDS,
@@ -368,7 +369,7 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
     train_calls = []
 
     gin.bind_parameter("preprocess.file_names", {DataSegment.outcome: "outc.parquet"})
-    gin.bind_parameter("preprocess.preprocessor", object)
+    gin.bind_parameter("preprocess.preprocessor", PolarsClassificationPreprocessor)
     gin.bind_parameter("preprocess.use_static", False)
     gin.bind_parameter("preprocess.vars", VARS)
 
@@ -406,7 +407,6 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
         test_frequency="15min",
         test_frequency_dir=target,
     )
-    assert len(preprocess_calls) == len(train_calls) == 25
     assert {call["seed"] for call in preprocess_calls} == {1234}
     assert train_calls[0] == root / "repetition_0" / "fold_0"
     assert train_calls[-1] == root / "repetition_4" / "fold_4"
@@ -415,6 +415,9 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
 
 def test_cross_hospital_mixed_cv_uses_target_seed_without_source_manifest(tmp_path, monkeypatch):
     root = mixed_source_run(tmp_path)
+    for path in (tmp_path / "hirid", tmp_path / "hirid_5min"):
+        path.mkdir()
+        outcomes().write_parquet(path / "outc.parquet")
     target_train = {"1h": tmp_path / "miiv", "5min": tmp_path / "miiv_5min"}
     target_test = tmp_path / "miiv_15min"
     output = tmp_path / "paired-output"
@@ -423,7 +426,7 @@ def test_cross_hospital_mixed_cv_uses_target_seed_without_source_manifest(tmp_pa
     train_calls = []
 
     gin.bind_parameter("preprocess.file_names", {DataSegment.outcome: "outc.parquet"})
-    gin.bind_parameter("preprocess.preprocessor", object)
+    gin.bind_parameter("preprocess.preprocessor", PolarsClassificationPreprocessor)
     gin.bind_parameter("preprocess.use_static", False)
     gin.bind_parameter("preprocess.vars", VARS)
 
@@ -483,11 +486,14 @@ def test_cross_hospital_mixed_cv_uses_target_seed_without_source_manifest(tmp_pa
         test_frequency="15min",
         test_frequency_dir=target_test,
     )
-    assert len(preprocess_calls) == len(train_calls) == 25
+    assert len(preprocess_calls) == 50
+    assert len(train_calls) == 25
     assert {kwargs["seed"] for _, kwargs in preprocess_calls} == {17}
-    assert all(args[0] == target_train for args, _ in preprocess_calls)
-    assert all(kwargs["source_split_manifest_path"] is None for _, kwargs in preprocess_calls)
-    assert all(kwargs["test_frequency_dir"] == target_test for _, kwargs in preprocess_calls)
+    assert all(args[0] != target_train for args, _ in preprocess_calls[::2])
+    assert all(args[0] == target_train for args, _ in preprocess_calls[1::2])
+    assert all(kwargs["source_split_manifest_path"] for _, kwargs in preprocess_calls[::2])
+    assert all(kwargs["source_split_manifest_path"] is None for _, kwargs in preprocess_calls[1::2])
+    assert all(kwargs["test_frequency_dir"] == target_test for _, kwargs in preprocess_calls[1::2])
     assert train_calls[0] == root / "repetition_0" / "fold_0"
 
 

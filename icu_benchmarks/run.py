@@ -177,6 +177,7 @@ def main(my_args=tuple(sys.argv[1:])):
     evaluate = args.eval
     experiment = args.experiment
     source_dir = args.source_dir
+    source_mixed_frequency_dirs = None
     paired_fold_eval = args.paired_fold_eval
     if paired_fold_eval and args.source_name is None and args.test_frequency_dir is not None:
         source_run = source_run_from_dir(source_dir)
@@ -276,6 +277,7 @@ def main(my_args=tuple(sys.argv[1:])):
                 source_train_dirs = {
                     key: Path(value) for key, value in configured[0].items()
                 }
+                source_mixed_frequency_dirs = source_train_dirs
                 source_data_dir = Path(next(iter(source_train_dirs.values())))
                 target_data_dir = args.test_frequency_dir
                 paired_source_frequency_dirs = source_train_dirs
@@ -429,6 +431,7 @@ def main(my_args=tuple(sys.argv[1:])):
         paired_fold_eval=paired_fold_eval,
         cross_hospital_mixed_eval=args.cross_hospital_mixed_eval,
         target_split_seed=target_split_seed if paired_fold_eval and mixed_paired else None,
+        source_train_frequency_dirs=source_mixed_frequency_dirs,
         profile=args.profile,
         profile_interval_seconds=args.profile_interval,
     )

@@ -10,7 +10,8 @@ set -euo pipefail
 #
 # Selection:
 #   HOSPITALS="hirid miiv"      (default)
-#   TARGET_HOSPITALS="$HOSPITALS" (default; target hospitals to evaluate)
+#   TARGET_HOSPITALS=""          (default; each source hospital only)
+#   TARGET_HOSPITALS="hirid miiv" (explicitly enable cross-hospital directions)
 #   MODELS="ALL"                (default; discover model folders)
 #   SOURCE_CONFIGS="ALL"        (default; discover frequency pairs)
 #   TARGET_FREQUENCIES="1h 15min 5min" (default)
@@ -25,7 +26,7 @@ DRY_RUN="${DRY_RUN:-1}"
 CPU="${CPU:-0}"
 DIAGNOSE="${DIAGNOSE:-0}"
 HOSPITALS="${HOSPITALS:-hirid miiv}"
-TARGET_HOSPITALS="${TARGET_HOSPITALS:-$HOSPITALS}"
+TARGET_HOSPITALS="${TARGET_HOSPITALS:-}"
 MODELS="${MODELS:-ALL}"
 SOURCE_CONFIGS="${SOURCE_CONFIGS:-ALL}"
 TARGET_FREQUENCIES="${TARGET_FREQUENCIES:-1h 15min 5min}"
@@ -168,7 +169,10 @@ try:
     }
     if any(metadata.get(key) != value for key, value in checks.items()):
         raise ValueError("run identity or evaluation settings differ")
-    if cross_hospital == "1" and metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+    if cross_hospital == "1" and (
+        metadata.get("evaluation_protocol") != "cross_hospital_mixed"
+        or metadata.get("preprocessing_protocol") != "cross_hospital_mixed_source_preprocessing_v1"
+    ):
         print("resume")
         sys.exit(0)
     source_manifests = metadata["source_manifests"]
@@ -196,6 +200,11 @@ if metadata.get("status") == "complete":
     except (ValueError, OSError):
         print("resume")
     else:
+        # Cross-hospital completion also needs CLI-side target split and
+        # source-only preprocessing validation before it may be skipped.
+        if cross_hospital == "1":
+            print("resume")
+            sys.exit(0)
         print("complete")
 else:
     print("resume")
@@ -211,7 +220,8 @@ selected=0
 cd -- "$REPO_DIR"
 for hospital in $HOSPITALS; do
   case "$hospital" in hirid|miiv) ;; *) echo "ERROR: unsupported hospital: $hospital" >&2; exit 2 ;; esac
-  for target_hospital in $TARGET_HOSPITALS; do
+  target_hospital_list="${TARGET_HOSPITALS:-$hospital}"
+  for target_hospital in $target_hospital_list; do
     case "$target_hospital" in hirid|miiv) ;; *) echo "ERROR: unsupported target hospital: $target_hospital" >&2; exit 2 ;; esac
     cross_hospital=0
     [[ "$hospital" == "$target_hospital" ]] || cross_hospital=1

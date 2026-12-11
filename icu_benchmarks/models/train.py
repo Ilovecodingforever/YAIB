@@ -51,6 +51,27 @@ def assure_minimum_length(dataset: Dataset) -> Dataset:
     return dataset
 
 
+def _source_grud_reference_means(source_dir: Path) -> np.ndarray:
+    """Recover GRU-D's source-training reference means without touching target data."""
+    checkpoint_path = next(
+        (
+            Path(source_dir) / name
+            for name in ("model.ckpt", "model-v1.ckpt", "last.ckpt")
+            if (Path(source_dir) / name).is_file()
+        ),
+        None,
+    )
+    if checkpoint_path is None:
+        raise ValueError(f"No source GRU-D checkpoint found in {source_dir}")
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    means = checkpoint.get("grud_reference_means")
+    if means is None:
+        raise ValueError(
+            "Source GRU-D checkpoint has no saved reference means; refusing to fit them from target data."
+        )
+    return np.asarray(means, dtype=np.float32)
+
+
 def _configured_dataset_vars(dataset_class: type) -> dict:
     """Read the vars binding without constructing a dataset just to inspect it."""
     selectors = [f"{dataset_class.__name__}.vars"]
@@ -162,15 +183,18 @@ def train_common(
         reference_means = None
         dataset_kwargs = {}
         if issubclass(dataset_class, (GRUDPredictionPandasDataset, GRUDPredictionPolarsDataset)):
-            variables = _configured_dataset_vars(dataset_class)
-            train_features = [view[DataSegment.features] for view in data.train.values()]
-            if hasattr(train_features[0], "select"):
-                combined_features = pl.concat(train_features, how="vertical_relaxed")
+            if load_weights:
+                reference_means = _source_grud_reference_means(source_dir)
             else:
-                import pandas as pd
+                variables = _configured_dataset_vars(dataset_class)
+                train_features = [view[DataSegment.features] for view in data.train.values()]
+                if hasattr(train_features[0], "select"):
+                    combined_features = pl.concat(train_features, how="vertical_relaxed")
+                else:
+                    import pandas as pd
 
-                combined_features = pd.concat(train_features, ignore_index=True)
-            reference_means = _grud_reference_means(combined_features, variables)
+                    combined_features = pd.concat(train_features, ignore_index=True)
+                reference_means = _grud_reference_means(combined_features, variables)
             dataset_kwargs = {"reference_means": reference_means}
         train_views = {
             frequency: dataset_class(
