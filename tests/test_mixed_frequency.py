@@ -34,8 +34,10 @@ from icu_benchmarks.data.split_process_data import (
     fitted_preprocessor_fingerprint,
     make_manifest_split_polars,
     make_single_split_polars,
+    preprocess_data,
     preprocess_mixed_frequency_data,
     preprocess_mixed_frequency_data_source_only,
+    preprocess_data_source_only,
 )
 from icu_benchmarks.models.dl_models.rnn import LSTMNet
 from icu_benchmarks.models.dl_models.grud import GRUDNet
@@ -61,8 +63,7 @@ def write_view(path: Path, ids=range(12), *, test_value=None) -> None:
     ids = list(ids)
     dynamic_rows = []
     for stay_id in ids:
-        lengths = {"hirid": 2, "hirid_5min": 4, "hirid_15min": 3}
-        length = lengths.get(path.name, 2)
+        length = 4 if "5min" in path.name else 3 if "15min" in path.name else 2
         values = [float(stay_id + 1), None] + [float(stay_id + 2)] * max(0, length - 2)
         if test_value is not None:
             values[0] = test_value
@@ -213,6 +214,219 @@ def test_source_only_mixed_preprocessing_accepts_all_paired_test_views(tmp_path,
     )
     assert test_frequency in data.test
     assert set(data.test[test_frequency][Segment.outcome]["stay_id"]).issubset(set(range(100, 112)))
+
+
+def test_source_only_single_preprocessing_does_not_mutate_no_static_configs(tmp_path):
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    write_view(source, range(12))
+    write_view(target, range(100, 112))
+    files = dict(FILES)
+    vars = dict(VARS)
+    original_files, original_vars = dict(files), dict(vars)
+    split = make_single_split_polars(
+        {Segment.outcome: pl.read_parquet(source / "outc.parquet")}, VARS, 5, 0, 5, 0, seed=17
+    )
+    source_manifest = tmp_path / "source_manifest.parquet"
+    pl.DataFrame(
+        [
+            {"seed": 17, "repetition": 0, "fold": 0, "split": name, "stay_id": stay_id}
+            for name in ("train", "val", "test")
+            for stay_id in split[name][Segment.outcome]["stay_id"].to_list()
+        ]
+    ).write_parquet(source_manifest)
+    data, _ = preprocess_data_source_only(
+        source,
+        target,
+        source_split_manifest_path=source_manifest,
+        target_split_manifest_path=tmp_path / "target_manifest.parquet",
+        file_names=files,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=False,
+        vars=vars,
+        target_split_seed=19,
+    )
+    assert files == original_files
+    assert vars == original_vars
+    assert data[Split.train][Segment.features].columns == data[Split.test][Segment.features].columns
+
+
+@pytest.mark.parametrize(
+    ("source_ids", "target_ids"),
+    [(range(12), range(100, 112)), (range(100, 112), range(200, 212))],
+    ids=["hirid_to_miiv", "miiv_to_hirid"],
+)
+def test_source_only_single_lstm_inference_uses_disjoint_target_cohort(tmp_path, source_ids, target_ids):
+    gin.bind_parameter("CommonPolarsDataset.vars", VARS)
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+    source_dir, target_dir = tmp_path / "source", tmp_path / "target"
+    write_view(source_dir, source_ids)
+    write_view(target_dir, target_ids, test_value=10_000.0)
+    source_manifest = tmp_path / "source_manifest.parquet"
+    source_data, _ = preprocess_data(
+        source_dir,
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=17,
+        cv_repetitions=5,
+        cv_folds=5,
+        repetition_index=0,
+        fold_index=0,
+        split_manifest_path=source_manifest,
+    )
+    source_log = tmp_path / "source_log"
+    source_log.mkdir()
+    train_common(
+        source_data,
+        log_dir=source_log,
+        model=LSTMNet,
+        mode=RunMode.classification,
+        epochs=1,
+        patience=1,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        precision=32,
+    )
+    source_checkpoint = (source_log / "model.ckpt").read_bytes()
+    target_data, _ = preprocess_data_source_only(
+        source_dir,
+        target_dir,
+        source_split_manifest_path=source_manifest,
+        target_split_manifest_path=tmp_path / "target_manifest.parquet",
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        target_split_seed=19,
+    )
+    evaluation_log = tmp_path / "evaluation"
+    evaluation_log.mkdir()
+    result = train_common(
+        target_data,
+        log_dir=evaluation_log,
+        model=LSTMNet,
+        mode=RunMode.classification,
+        eval_only=True,
+        load_weights=True,
+        source_dir=source_log,
+        source_only_preprocessing=True,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        precision=32,
+    )
+    assert np.isfinite(result)
+    assert set(target_data[Split.test][Segment.outcome]["stay_id"]).issubset(set(target_ids))
+    assert (source_log / "model.ckpt").read_bytes() == source_checkpoint
+    assert (evaluation_log / "test_metrics.json").is_file()
+    assert json.loads((evaluation_log / "source_loss_weight_status.json").read_text())["status"] == "restored_unweighted"
+
+
+@pytest.mark.parametrize("model", [LSTMNet, GRUDNet], ids=["lstm", "grud"])
+def test_source_only_mixed_inference_end_to_end(tmp_path, model):
+    gin.bind_parameter("CommonPolarsDataset.vars", VARS)
+    gin.bind_parameter("DLPredictionWrapper.loss", F.cross_entropy)
+    gin.bind_parameter("LSTMNet.hidden_dim", 2)
+    gin.bind_parameter("LSTMNet.layer_dim", 1)
+    gin.bind_parameter("LSTMNet.num_classes", 2)
+    gin.bind_parameter("GRUDPredictionPolarsDataset.vars", GRUD_VARS)
+    gin.bind_parameter("GRUDPredictionPolarsDataset.time_unit", "hours")
+    gin.bind_parameter("GRUDNet.hidden_dim", 2)
+    gin.bind_parameter("GRUDNet.layer_dim", 1)
+    gin.bind_parameter("GRUDNet.num_classes", 2)
+
+    source_root, target_root = tmp_path / "source", tmp_path / "target"
+    source_dirs = {frequency: source_root / name for frequency, name in (("1h", "hirid"), ("5min", "hirid_5min"))}
+    target_dirs = {frequency: target_root / name for frequency, name in (("1h", "miiv"), ("5min", "miiv_5min"))}
+    source_test = source_root / "hirid_15min"
+    target_test = target_root / "miiv_15min"
+    for path in (*source_dirs.values(), source_test):
+        write_view(path, range(12))
+    for path in (*target_dirs.values(), target_test):
+        write_view(path, range(100, 112), test_value=10_000.0)
+
+    source_manifest = tmp_path / "source_manifest.parquet"
+    split = make_single_split_polars(
+        {Segment.outcome: pl.read_parquet(source_dirs["1h"] / "outc.parquet")},
+        VARS,
+        5,
+        0,
+        5,
+        0,
+        seed=17,
+    )
+    pl.DataFrame(
+        [
+            {"seed": 17, "repetition": 0, "fold": 0, "split": name, "stay_id": stay_id}
+            for name in ("train", "val", "test")
+            for stay_id in split[name][Segment.outcome]["stay_id"].to_list()
+        ]
+    ).write_parquet(source_manifest)
+    source_data = preprocess_mixed_frequency_data(
+        source_dirs,
+        test_frequency="15min",
+        test_frequency_dir=source_test,
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        split_manifest_path=source_manifest,
+        source_split_manifest_path=source_manifest,
+    )
+    source_log = tmp_path / "source_log"
+    source_log.mkdir()
+    train_common(
+        source_data,
+        log_dir=source_log,
+        model=model,
+        mode=RunMode.classification,
+        epochs=1,
+        patience=1,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        precision=32,
+    )
+    checkpoint_bytes = (source_log / "model.ckpt").read_bytes()
+    target_data, _ = preprocess_mixed_frequency_data_source_only(
+        source_dirs,
+        target_dirs,
+        target_test_frequency="15min",
+        target_test_frequency_dir=target_test,
+        source_split_manifest_path=source_manifest,
+        target_split_manifest_path=tmp_path / "target_manifest.parquet",
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        target_split_seed=19,
+    )
+    evaluation_log = tmp_path / "evaluation_log"
+    evaluation_log.mkdir()
+    result = train_common(
+        target_data,
+        log_dir=evaluation_log,
+        model=model,
+        mode=RunMode.classification,
+        eval_only=True,
+        load_weights=True,
+        source_dir=source_log,
+        source_only_preprocessing=True,
+        batch_size=2,
+        cpu=True,
+        num_workers=0,
+        precision=32,
+    )
+    assert np.isfinite(result)
+    assert set(target_data.test["15min"][Segment.outcome]["stay_id"]).issubset(set(range(100, 112)))
+    assert (evaluation_log / "test_metrics.json").is_file()
+    assert (source_log / "model.ckpt").read_bytes() == checkpoint_bytes
 
 
 def test_grud_evaluation_recovers_reference_means_from_source_checkpoint(tmp_path):
@@ -1041,6 +1255,7 @@ def test_manifest_checkpoint_evaluation_cpu_smoke(tmp_path):
     )
     evaluation_log = tmp_path / "evaluation_log"
     evaluation_log.mkdir()
+    source_checkpoint_bytes = (source_log / "model.ckpt").read_bytes()
     result = train_common(
         evaluation_data,
         log_dir=evaluation_log,
@@ -1056,10 +1271,12 @@ def test_manifest_checkpoint_evaluation_cpu_smoke(tmp_path):
         persistent_workers=False,
         precision=32,
         mixed_seed=999,
+        source_only_preprocessing=True,
     )
     assert np.isfinite(result)
     assert (evaluation_log / "test_metrics.json").exists()
     assert evaluation_manifest.read_bytes() == source_manifest.read_bytes()
+    assert (source_log / "model.ckpt").read_bytes() == source_checkpoint_bytes
 
 
 def test_train_common_restores_an_earlier_best_checkpoint(tmp_path, monkeypatch):

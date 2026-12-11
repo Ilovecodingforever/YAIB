@@ -104,6 +104,11 @@ def preprocess_data(
             DataSegment.outcome,
         ]
 
+    # Source-only transfer calls this function twice with the same configs;
+    # keep the caller's dictionaries and the second target call untouched.
+    file_names = dict(file_names)
+    vars = copy.deepcopy(vars)
+
     check_required_keys(vars, required_var_types)
     check_required_keys(file_names, required_segments)
 

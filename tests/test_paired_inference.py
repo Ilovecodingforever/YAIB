@@ -31,6 +31,7 @@ from icu_benchmarks.paired_inference import (
     validate_manifest_reconstruction,
     validate_mixed_source_manifests,
     validate_mixed_target_frequency_views,
+    materialize_source_split_manifests,
     validate_completed_paired_run,
     validate_source_run,
 )
@@ -147,6 +148,37 @@ def test_mixed_source_root_discovers_folds_and_validates_manifests(tmp_path):
     assert len(checkpoints) == 25
     assert checkpoints[(4, 4)] == root / "repetition_4" / "fold_4" / "model.joblib"
     assert validate_mixed_source_manifests(root / "repetition_0" / "fold_0") == {17}
+
+
+def test_historical_single_source_manifests_are_reconstructed_in_output(tmp_path):
+    root = source_run(tmp_path)
+    source_data = tmp_path / "source-data"
+    source_data.mkdir()
+    outcomes().write_parquet(source_data / "outc.parquet")
+    output = tmp_path / "evaluation"
+
+    manifest_dir, mode, seed = materialize_source_split_manifests(
+        root,
+        output,
+        source_data,
+        seed=17,
+        file_names={DataSegment.outcome: "outc.parquet"},
+        vars=VARS,
+    )
+    assert mode == "reconstructed"
+    assert seed == 17
+    assert manifest_dir == output / "reconstructed_source_splits"
+    assert len(list(manifest_dir.glob("repetition_*/fold_*/split_manifest.parquet"))) == 25
+    saved = pl.read_parquet(manifest_dir / "repetition_0/fold_0/split_manifest.parquet")
+    expected = make_single_split_polars({DataSegment.outcome: outcomes()}, VARS, 5, 0, 5, 0, seed=17)
+    assert {
+        (row["split"], row["stay_id"])
+        for row in saved.to_dicts()
+    } == {
+        (split, stay_id)
+        for split in ("train", "val", "test")
+        for stay_id in expected[split][DataSegment.outcome]["stay_id"].to_list()
+    }
 
 
 def test_mixed_source_manifest_seed_and_location_metadata_are_validated(tmp_path):

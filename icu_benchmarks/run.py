@@ -23,12 +23,12 @@ from icu_benchmarks.paired_inference import (
     mark_paired_complete,
     source_run_from_dir,
     recover_mixed_source_seed,
-    recover_source_seed,
     validate_cross_hospital_metadata,
     validate_mixed_target_frequency_views,
     source_preprocessing_input_fingerprint,
     finalize_cross_hospital_metadata,
     validate_mixed_source_manifests,
+    materialize_source_split_manifests,
 )
 from icu_benchmarks.run_utils import (
     parse_args,
@@ -264,6 +264,20 @@ def main(my_args=tuple(sys.argv[1:])):
             source_config_dir = source_run_from_dir(source_dir) / "repetition_0" / "fold_0"
         gin.parse_config_file(source_config_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
+        source_split_train_size = train_size
+        if source_only_paired_eval and source_split_train_size is None:
+            try:
+                source_split_train_size = resolve_gin_value(gin.query_parameter("execute_repeated_cv.train_size"))
+            except (KeyError, ValueError):
+                source_split_train_size = None
+        source_split_debug = args.debug
+        if source_only_paired_eval:
+            try:
+                configured_debug = resolve_gin_value(gin.query_parameter("execute_repeated_cv.debug"))
+                if configured_debug is not None:
+                    source_split_debug = bool(configured_debug)
+            except (KeyError, ValueError):
+                pass
         source_configured_mixed = _configured_mixed_frequency_assignments()
         mixed_paired = _bind_mixed_frequency_assignments(
             args,
@@ -313,12 +327,7 @@ def main(my_args=tuple(sys.argv[1:])):
                 target_train_frequency_dirs = None
                 target_frequency_view_fingerprint = None
                 if source_only_paired_eval:
-                    _, recovered_seed = recover_source_seed(source_dir)
-                    if paired_source_seed != recovered_seed:
-                        raise ValueError(
-                            "--paired-source-seed does not match the seed recovered from source split manifests"
-                        )
-                    target_split_seed = recovered_seed
+                    target_split_seed = paired_source_seed
                     target_frequency_view_fingerprint = source_preprocessing_input_fingerprint(
                         {"target": target_data_dir}, file_names
                     )
@@ -337,6 +346,21 @@ def main(my_args=tuple(sys.argv[1:])):
                 )
             paired_parent = log_dir / ("paired_5x5_manifest" if mixed_paired else "paired_5x5") / source_run.name
             run_dir = args.paired_run_dir or paired_parent
+            source_manifest_dir = None
+            source_manifest_mode = "original"
+            if source_only_paired_eval:
+                source_manifest_dir, source_manifest_mode, validated_seed = materialize_source_split_manifests(
+                    source_run,
+                    run_dir,
+                    source_data_dir,
+                    seed=target_split_seed,
+                    file_names=file_names,
+                    vars=vars,
+                    train_size=source_split_train_size,
+                    debug=source_split_debug,
+                )
+                if validated_seed != target_split_seed:
+                    raise ValueError("Historical source split reconstruction did not establish the supplied seed")
             paired_metadata = {}
             if mixed_paired:
                 paired_metadata = {
@@ -354,7 +378,11 @@ def main(my_args=tuple(sys.argv[1:])):
                     target_split_seed = None
                 if source_only_paired_eval:
                     paired_metadata = {
-                        "source_seed_status": "manifest_based; recovered source seed used for target-hospital splits",
+                        "source_seed_status": (
+                            "manifest_based; recovered from saved source manifests"
+                            if source_manifest_mode == "original"
+                            else "explicitly supplied; source manifests reconstructed and verified in output"
+                        ),
                         "manifest_based": True,
                     }
             prepare_kwargs = dict(paired_metadata)
@@ -375,6 +403,8 @@ def main(my_args=tuple(sys.argv[1:])):
                         "target_split_seed": target_split_seed,
                         "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
                         "source_preprocessing_input_fingerprint": source_preprocessing_fingerprint,
+                        "source_manifest_dir": source_manifest_dir,
+                        "source_manifest_mode": source_manifest_mode,
                     }
                 )
             prepare_paired_run(
@@ -476,6 +506,7 @@ def main(my_args=tuple(sys.argv[1:])):
         cross_hospital_mixed_eval=args.cross_hospital_mixed_eval,
         target_split_seed=target_split_seed if paired_fold_eval and (mixed_paired or source_only_paired_eval) else None,
         source_data_dir=source_data_dir if paired_fold_eval and source_only_paired_eval else None,
+        source_manifest_dir=source_manifest_dir if paired_fold_eval and source_only_paired_eval else None,
         source_train_frequency_dirs=source_mixed_frequency_dirs,
         profile=args.profile,
         profile_interval_seconds=args.profile_interval,

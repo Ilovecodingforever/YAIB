@@ -105,7 +105,7 @@ run_eval() {
   local source_data="$DATA_ROOT/$source" target_data="$DATA_ROOT/$target"
   local checkpoint="$source_run/repetition_0/fold_0"
   local paired_logs_root="$PAIRED_LOGS"
-  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 ]]; then
     paired_logs_root="$CROSS_PAIRED_LOGS"
   fi
   local output="$paired_logs_root/$target/$TASK/$model/_from_$source/paired_5x5/$(basename "$source_run")"
@@ -123,7 +123,7 @@ run_eval() {
     return 0
   fi
   local output_status="new"
-  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 ]]; then
     output_status="resume" # The CLI performs source-only provenance validation.
   elif [[ -n "$SEED" ]]; then
     if ! output_status="$(paired_output_status "$output" "$source_run" "$source" "$target" "$model" "$SEED")"; then
@@ -142,7 +142,7 @@ run_eval() {
     -l "$paired_logs_root" -sn "$source" -n "$target"
     --source-dir "$checkpoint" --paired-source-data-dir "$source_data"
     --paired-run-dir "$output")
-  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 ]]; then
     cmd+=(--source-only-paired-eval)
   fi
   if [[ "$CPU" == 1 ]]; then

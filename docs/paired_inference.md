@@ -42,22 +42,33 @@ reference means are read from the source checkpoint's saved
 `grud_reference_means` state; a legacy checkpoint without those means is
 rejected for source-only cross-hospital evaluation.
 
+New checkpoints also persist their source classification loss weights. Older
+checkpoints without that optional field are evaluated without reconstructing
+weights from target labels; exact source weighting is unavailable for those
+artifacts.
+
 The previous target-fitted cross-hospital implementation used a different
 protocol and is not resumable as a corrected run. Corrected outputs carry the
-explicit preprocessing protocol identifier and must use a new output location
-or be regenerated after an incompatibility error.
+explicit preprocessing protocol identifier; the mixed launcher stores
+cross-hospital results under `logs_mixed_paired_5x5_source_preprocessing`.
+They must use a new output location or be regenerated after an incompatibility
+error.
 
 The same source-only rule is available for single-frequency transfer with
-`--source-only-paired-eval`. It requires all 25 source split manifests and
-reconstructs the ordinary single-frequency recipe from each source training
-partition before applying it to the target hospital. These results use a
+`--source-only-paired-eval`. It validates all 25 source splits, using saved
+manifests when present. Historical runs without manifests require an
+explicit, verified `--paired-source-seed`; YAIB reconstructs the ordinary
+single-frequency recipe partitions from the source cohort and stores the
+reconstructed manifests only in the evaluation output. These results use a
 separate `logs_paired_5x5_source_preprocessing` root; historical
 `logs_paired_5x5` results are not rewritten or reused.
 
-Mixed-frequency and source-only single-frequency runs recover and verify the
-common seed from the 25 saved source split manifests. Legacy single-frequency
-commands without `--source-only-paired-eval` retain their explicit
-`--paired-source-seed` behavior and historical outputs.
+Mixed-frequency runs recover and verify the common seed from the 25 saved
+source split manifests. Source-only single-frequency runs do the same when
+manifests exist; historical runs require the explicit verified seed described
+above. Legacy single-frequency commands without
+`--source-only-paired-eval` retain their explicit `--paired-source-seed`
+behavior and historical outputs.
 
 The executable examples below use `SEED=0` only as a concrete example. Replace
 it with the seed asserted for the selected source run before launching.
@@ -142,6 +153,7 @@ For MIMIC-IV to HiRID:
 ```bash
 CPU=1 DRY_RUN=0 HOSPITALS=miiv TARGET_HOSPITALS=hirid \
   MODELS="LSTM GRUD" bash ./run_remaining_yaib_mixed_inference_conda.sh
+```
 
 For single-frequency source-only transfer, opt in explicitly; this keeps the
 historical launcher default unchanged:
@@ -154,8 +166,8 @@ CPU=1 DRY_RUN=0 SOURCE_ONLY_TRANSFER=1 SEED=1234 \
 
 The source-only preprocessing fit uses source train patients only. Target
 train/validation/test patients are transformed with that fitted recipe, and
-GRU-D means come from the source checkpoint. A missing source schema, source
-manifest, or source GRU-D means fails clearly instead of deriving state from
-target data.
-```
+GRU-D means come from the source checkpoint. A missing source schema or source
+GRU-D means fails clearly instead of deriving state from target data; a
+historical missing source manifest is handled only through the explicit,
+verified-seed reconstruction path described above.
 

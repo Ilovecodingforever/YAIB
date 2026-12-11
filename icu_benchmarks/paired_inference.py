@@ -19,6 +19,7 @@ from icu_benchmarks.data.split_process_data import (
     load_split_manifest,
     make_single_split_polars,
     validate_manifest_reference,
+    write_split_manifest,
 )
 
 
@@ -163,6 +164,122 @@ def validate_mixed_source_manifests(source_dir: Path) -> set[int]:
                 raise ValueError(f"Split manifest metadata does not match its path: {path}")
             seeds.add(seed)
     return seeds
+
+
+def materialize_source_split_manifests(
+    source_dir: Path,
+    output_dir: Path,
+    source_data_dir: Path,
+    *,
+    seed: int,
+    file_names: dict[str, str],
+    vars: dict[str, Any],
+    train_size: float | None = None,
+    debug: bool = False,
+) -> tuple[Path | None, str, int]:
+    """Validate original source manifests or reconstruct them in evaluation output.
+
+    A partial historical set is accepted only when every available manifest
+    agrees with the explicitly supplied reconstruction seed and membership.
+    """
+    source_run = source_run_from_dir(source_dir)
+    original = {
+        (repetition, fold): source_run / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+        for repetition in range(PAIRED_REPETITIONS)
+        for fold in range(PAIRED_FOLDS)
+    }
+    available = {key: path for key, path in original.items() if path.is_file()}
+    if len(available) == len(original):
+        seeds = validate_mixed_source_manifests(source_run)
+        if seeds != {int(seed)}:
+            raise ValueError(f"Supplied source seed {seed} disagrees with saved source seeds: {sorted(seeds)}")
+        validate_manifest_data_paths(source_run, [Path(source_data_dir)], file_names, vars)
+        outcome = _outcomes(Path(source_data_dir), file_names, vars)
+        for (repetition, fold), manifest in original.items():
+            expected = make_single_split_polars(
+                {DataSegment.outcome: outcome},
+                vars,
+                PAIRED_REPETITIONS,
+                repetition,
+                PAIRED_FOLDS,
+                fold,
+                train_size=train_size,
+                debug=debug,
+                seed=seed,
+                runmode=RunMode.classification,
+            )
+            _, _, _, saved_membership = _manifest_membership(manifest)
+            expected_membership = {
+                (split, stay_id)
+                for split in ("train", "val", "test")
+                for stay_id in expected[split][DataSegment.outcome][vars[VarType.group]].to_list()
+            }
+            if saved_membership != expected_membership:
+                raise ValueError(f"Saved source manifest disagrees with supplied seed/cohort: {manifest}")
+        return None, "original", int(seed)
+
+    outcome = _outcomes(Path(source_data_dir), file_names, vars)
+    reconstructed_dir = Path(output_dir) / "reconstructed_source_splits"
+    reference_payload = json.dumps(
+        outcome.select([vars[VarType.group], vars[VarType.label]]).sort(vars[VarType.group]).to_dict(as_series=False),
+        sort_keys=True,
+        default=str,
+    )
+    reference_identity = {
+        "path": str(_outcome_path(Path(source_data_dir), file_names).resolve()),
+        "sha256": hashlib.sha256(reference_payload.encode()).hexdigest(),
+    }
+    for repetition in range(PAIRED_REPETITIONS):
+        for fold in range(PAIRED_FOLDS):
+            expected = make_single_split_polars(
+                {DataSegment.outcome: outcome},
+                vars,
+                PAIRED_REPETITIONS,
+                repetition,
+                PAIRED_FOLDS,
+                fold,
+                train_size=train_size,
+                debug=debug,
+                seed=seed,
+                runmode=RunMode.classification,
+            )
+            existing = original[(repetition, fold)]
+            if existing.is_file():
+                existing_seed, existing_rep, existing_fold, existing_membership = _manifest_membership(existing)
+                manifest_frame, _, _, _, _ = load_split_manifest(existing)
+                validate_manifest_reference(manifest_frame, outcome, vars, existing)
+                expected_membership = {
+                    (split, stay_id)
+                    for split in ("train", "val", "test")
+                    for stay_id in expected[split][DataSegment.outcome][vars[VarType.group]].to_list()
+                }
+                if (existing_seed, existing_rep, existing_fold) != (seed, repetition, fold):
+                    raise ValueError(f"Saved source manifest metadata is incompatible: {existing}")
+                if existing_membership != expected_membership:
+                    raise ValueError(f"Saved source manifest disagrees with supplied seed/cohort: {existing}")
+            target = reconstructed_dir / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+            if target.is_file():
+                generated_seed, generated_rep, generated_fold, generated_membership = _manifest_membership(target)
+                if (generated_seed, generated_rep, generated_fold) != (seed, repetition, fold):
+                    raise ValueError(f"Reconstructed source manifest metadata changed: {target}")
+                expected_membership = {
+                    (split, stay_id)
+                    for split in ("train", "val", "test")
+                    for stay_id in expected[split][DataSegment.outcome][vars[VarType.group]].to_list()
+                }
+                if generated_membership != expected_membership:
+                    raise ValueError(f"Reconstructed source manifest disagrees with source cohort: {target}")
+                continue
+            write_split_manifest(
+                target,
+                expected,
+                vars[VarType.group],
+                seed,
+                repetition,
+                fold,
+                reference_identity,
+            )
+    return reconstructed_dir, "reconstructed", int(seed)
 
 
 def validate_manifest_data_paths(
@@ -387,6 +504,8 @@ def _request_metadata(
     target_frequency_view_fingerprint: str | None = None,
     source_preprocessing_input_fingerprint: str | None = None,
     source_only_paired_eval: bool = False,
+    source_manifest_dir: Path | None = None,
+    source_manifest_mode: str = "original",
 ) -> dict[str, Any]:
     metadata = {
         "protocol": PAIRED_PROTOCOL,
@@ -415,15 +534,17 @@ def _request_metadata(
             f"repetition_{repetition}/fold_{fold}": hashlib.sha256(path.read_bytes()).hexdigest()
             for (repetition, fold), path in sorted(checkpoints.items())
         }
+        manifest_root = Path(source_manifest_dir) if source_manifest_dir is not None else Path(source_run)
+        metadata["source_manifest_mode"] = source_manifest_mode
         metadata["source_manifests"] = {
             f"repetition_{repetition}/fold_{fold}": {
                 "path": str(
-                    (Path(source_run) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet")
+                    (manifest_root / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet")
                     .resolve()
                 ),
                 "sha256": hashlib.sha256(
                     (
-                        Path(source_run)
+                        manifest_root
                         / f"repetition_{repetition}"
                         / f"fold_{fold}"
                         / "split_manifest.parquet"
@@ -500,6 +621,8 @@ def prepare_paired_run(
     target_frequency_view_fingerprint: str | None = None,
     source_preprocessing_input_fingerprint: str | None = None,
     source_only_paired_eval: bool = False,
+    source_manifest_dir: Path | None = None,
+    source_manifest_mode: str = "original",
 ) -> dict[str, Any]:
     """Create or validate a resumable paired output directory."""
     run_dir = Path(run_dir)
@@ -522,18 +645,26 @@ def prepare_paired_run(
         target_frequency_view_fingerprint=target_frequency_view_fingerprint,
         source_preprocessing_input_fingerprint=source_preprocessing_input_fingerprint,
         source_only_paired_eval=source_only_paired_eval,
+        source_manifest_dir=source_manifest_dir,
+        source_manifest_mode=source_manifest_mode,
     )
     metadata_path = run_dir / "paired_eval_metadata.json"
     if run_dir.exists() and any(run_dir.iterdir()):
-        # Repair only the old numeric target name when the output path and data
-        # directory identify one target unambiguously.
-        repair_gpu_shadowed_target_metadata(run_dir)
-        if not metadata_path.is_file():
-            raise ValueError(f"Existing paired output has no provenance metadata: {run_dir}")
-        existing = _read_json(metadata_path)
-        if not isinstance(existing, dict) or not _metadata_request_matches(existing, request):
-            raise ValueError(f"Existing paired output metadata does not match the requested run: {run_dir}")
-        return existing
+        if not metadata_path.is_file() and all(path.name == "reconstructed_source_splits" for path in run_dir.iterdir()):
+            # Manifest materialization precedes metadata creation so its hash
+            # can be included in the request. This is the only pre-metadata
+            # output allowed for a new source-only run.
+            pass
+        else:
+            # Repair only the old numeric target name when the output path and
+            # data directory identify one target unambiguously.
+            repair_gpu_shadowed_target_metadata(run_dir)
+            if not metadata_path.is_file():
+                raise ValueError(f"Existing paired output has no provenance metadata: {run_dir}")
+            existing = _read_json(metadata_path)
+            if not isinstance(existing, dict) or not _metadata_request_matches(existing, request):
+                raise ValueError(f"Existing paired output metadata does not match the requested run: {run_dir}")
+            return existing
 
     run_dir.mkdir(parents=True, exist_ok=True)
     metadata = {
@@ -665,9 +796,11 @@ def single_preprocessing_fold_is_valid(
     repetition: int,
     fold: int,
     source_input_fingerprint: str | None = None,
+    source_manifest_dir: Path | None = None,
 ) -> bool:
     path = Path(fold_dir) / "single_preprocessing.json"
-    source_manifest = Path(source_run) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+    source_manifest_root = Path(source_manifest_dir) if source_manifest_dir is not None else Path(source_run)
+    source_manifest = source_manifest_root / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
     if not path.is_file() or not source_manifest.is_file():
         return False
     try:

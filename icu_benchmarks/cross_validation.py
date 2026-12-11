@@ -93,6 +93,7 @@ def execute_repeated_cv(
     cross_hospital_mixed_eval: bool = False,
     target_split_seed: Optional[int] = None,
     source_data_dir: Optional[Path] = None,
+    source_manifest_dir: Optional[Path] = None,
     source_train_frequency_dirs: Optional[dict[str, Path]] = None,
     train_frequency_dirs: Optional[dict[str, Path]] = None,
     test_frequency: Optional[str] = None,
@@ -238,7 +239,12 @@ def execute_repeated_cv(
                     )
                 elif source_only_paired_eval:
                     fold_is_compatible = single_preprocessing_fold_is_valid(
-                        repetition_fold_dir, source_run, repetition, fold_index, source_single_input_fingerprint
+                        repetition_fold_dir,
+                        source_run,
+                        repetition,
+                        fold_index,
+                        source_single_input_fingerprint,
+                        source_manifest_dir,
                     )
                 else:
                     fold_is_compatible = True
@@ -270,8 +276,12 @@ def execute_repeated_cv(
                     fold_profiler.start()
                 start_time = datetime.now()
                 if source_only_paired_eval:
+                    source_manifest_root = source_manifest_dir or source_run
                     source_manifest = (
-                        source_run / f"repetition_{repetition}" / f"fold_{fold_index}" / "split_manifest.parquet"
+                        source_manifest_root
+                        / f"repetition_{repetition}"
+                        / f"fold_{fold_index}"
+                        / "split_manifest.parquet"
                     )
                     target_manifest = repetition_fold_dir / "split_manifest.parquet"
                     if target_manifest.is_file():

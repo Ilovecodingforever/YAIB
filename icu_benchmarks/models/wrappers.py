@@ -1,4 +1,5 @@
 import logging
+import json
 from abc import ABC
 from dataclasses import asdict
 from typing import Dict, Any, List, Optional, Union
@@ -108,6 +109,10 @@ class BaseModule(LightningModule):
     def on_save_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         checkpoint["class"] = self.__class__
         checkpoint["trained_columns"] = self.trained_columns
+        if hasattr(self, "loss_weights"):
+            checkpoint["source_loss_weights"] = (
+                self.loss_weights.detach().cpu() if isinstance(self.loss_weights, Tensor) else self.loss_weights
+            )
         if self.target_transform is not None:
             checkpoint["target_transform"] = asdict(self.target_transform)
         return super().on_save_checkpoint(checkpoint)
@@ -118,6 +123,14 @@ class BaseModule(LightningModule):
                 raise ValueError("Regression checkpoint has no target transform; retrain legacy models.")
             self.target_transform = TargetTransform(**checkpoint["target_transform"])
         self.trained_columns = checkpoint.get("trained_columns")
+        if "source_loss_weights" in checkpoint:
+            self.loss_weights = checkpoint["source_loss_weights"]
+            self.source_loss_weights_status = (
+                "restored" if self.loss_weights is not None else "restored_unweighted"
+            )
+        else:
+            # Historical checkpoints predate source-only evaluation metadata.
+            self.source_loss_weights_status = "legacy_unweighted"
 
     def save_model(self, save_path, file_name, file_extension):
         raise NotImplementedError()
@@ -620,6 +633,10 @@ class MLWrapper(BaseModule, ABC):
                     "trained_columns": self.trained_columns,
                 }
             dump(artifact, path)
+            if self.trained_columns is not None:
+                (save_path / f"{file_name}_trained_columns.json").write_text(
+                    json.dumps(list(self.trained_columns)) + "\n"
+                )
             logging.info(f"Model saved to {str(path.resolve())}.")
         except Exception as e:
             logging.error(f"Cannot save model to path {str(path.resolve())}: {e}.")

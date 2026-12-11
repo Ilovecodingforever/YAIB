@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 from pathlib import Path
 from typing import Literal, Optional
@@ -317,6 +318,16 @@ def train_common(
             raise ValueError("Target feature names/order do not match the source checkpoint schema.")
         if target_transform is not None and model.target_transform != target_transform:
             raise ValueError("Model and source-only preprocessing target transforms do not match.")
+        if isinstance(getattr(model, "loss_weights", None), torch.Tensor):
+            model.loss_weights = model.loss_weights.to(model.device)
+        loss_weight_status = getattr(model, "source_loss_weights_status", "legacy_unweighted")
+        if loss_weight_status == "legacy_unweighted":
+            logging.warning(
+                "Source checkpoint has no serialized classification-loss weights; source-only test loss is unweighted."
+            )
+        (Path(log_dir) / "source_loss_weight_status.json").write_text(
+            json.dumps({"status": loss_weight_status}, sort_keys=True) + "\n"
+        )
     else:
         model.target_transform = target_transform
     if target_transform is not None and not source_evaluation:
@@ -498,6 +509,10 @@ def load_model(model, source_dir, pl_model=True, *, mode, input_size=None) -> DL
                 model.target_transform = TargetTransform(**artifact["target_transform"])
             if artifact.get("trained_columns") is not None:
                 model.set_trained_columns(artifact["trained_columns"])
+            else:
+                sidecar = Path(source_dir) / f"{model_path.stem}_trained_columns.json"
+                if sidecar.is_file():
+                    model.set_trained_columns(json.loads(sidecar.read_text()))
         if getattr(model, "target_transform", None) is not None and model.target_transform != TargetTransform.load(source_dir):
             raise ValueError("Model and target_transform.json do not match.")
     else:
