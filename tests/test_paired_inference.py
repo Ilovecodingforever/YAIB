@@ -181,6 +181,132 @@ def test_historical_single_source_manifests_are_reconstructed_in_output(tmp_path
     }
 
 
+def test_historical_source_only_output_aggregates_finalizes_and_resumes(tmp_path):
+    source = source_run(tmp_path)
+    source_data = tmp_path / "source-data"
+    source_data.mkdir()
+    outcomes().write_parquet(source_data / "outc.parquet")
+    output = tmp_path / "evaluation"
+    manifest_dir, mode, seed = materialize_source_split_manifests(
+        source,
+        output,
+        source_data,
+        seed=17,
+        file_names={DataSegment.outcome: "outc.parquet"},
+        vars=VARS,
+    )
+    checkpoints = validate_source_run(source)[1]
+    metadata = prepare_paired_run(
+        output,
+        source,
+        checkpoints,
+        "hirid",
+        "miiv",
+        "LSTM",
+        1234,
+        source_data,
+        tmp_path / "target-data",
+        source_seed_status=(
+            "user-asserted; source manifests reconstructed consistently from the supplied seed and source cohort; "
+            "not independently verified"
+        ),
+        manifest_based=True,
+        source_only_paired_eval=True,
+        target_split_seed=19,
+        target_frequency_view_fingerprint="a" * 64,
+        source_preprocessing_input_fingerprint="b" * 64,
+        source_manifest_dir=manifest_dir,
+        source_manifest_mode=mode,
+    )
+    assert "user-asserted" in metadata["source_seed_status"]
+    assert "not independently verified" in metadata["source_seed_status"]
+
+    target_outcome = outcomes(range(100, 120))
+    metric_paths = []
+    for repetition in range(PAIRED_REPETITIONS):
+        for fold in range(PAIRED_FOLDS):
+            target_split = make_single_split_polars(
+                {DataSegment.outcome: target_outcome},
+                VARS,
+                5,
+                repetition,
+                5,
+                fold,
+                seed=19,
+            )
+            fold_dir = output / f"repetition_{repetition}" / f"fold_{fold}"
+            fold_dir.mkdir(parents=True)
+            metric_paths.append(fold_dir / "test_metrics.json")
+            (fold_dir / "test_metrics.json").write_text(
+                json.dumps({"AUC": 0.5 + repetition / 100, "PR": 0.2 + fold / 100})
+            )
+            pl.DataFrame(
+                [
+                    {
+                        "seed": 19,
+                        "repetition": repetition,
+                        "fold": fold,
+                        "split": split_name,
+                        "stay_id": stay_id,
+                    }
+                    for split_name in ("train", "val", "test")
+                    for stay_id in target_split[split_name][DataSegment.outcome]["stay_id"].to_list()
+                ]
+            ).write_parquet(fold_dir / "split_manifest.parquet")
+
+    # An interrupted run may already contain valid folds; reconstruction and
+    # provenance must remain resumable without replacing those results.
+    partial_folds = metric_paths[:10]
+    for path in metric_paths[10:]:
+        path.unlink()
+    preserved = {path: path.read_bytes() for path in partial_folds}
+    resumed = prepare_paired_run(
+        output,
+        source,
+        checkpoints,
+        "hirid",
+        "miiv",
+        "LSTM",
+        1234,
+        source_data,
+        tmp_path / "target-data",
+        source_seed_status=(
+            "user-asserted; source manifests reconstructed consistently from the supplied seed and source cohort; "
+            "not independently verified"
+        ),
+        manifest_based=True,
+        source_only_paired_eval=True,
+        target_split_seed=19,
+        target_frequency_view_fingerprint="a" * 64,
+        source_preprocessing_input_fingerprint="b" * 64,
+        source_manifest_dir=manifest_dir,
+        source_manifest_mode=mode,
+    )
+    assert resumed["status"] == "in_progress"
+    assert {path: path.read_bytes() for path in partial_folds} == preserved
+
+    for path in metric_paths[10:]:
+        path.write_text(json.dumps({"AUC": 0.7, "PR": 0.3}))
+    run_utils.aggregate_results(output)
+    validate_completed_paired_run(output, require_aggregates=True)
+    metadata = run_module.finalize_cross_hospital_metadata(
+        output,
+        target_split_seed=19,
+        source_only=True,
+    )
+    mark_paired_complete(output)
+    completed = json.loads((output / "paired_eval_metadata.json").read_text())
+    assert metadata["source_manifest_mode"] == "reconstructed"
+    assert completed["status"] == "complete"
+    assert completed["completed_fold_count"] == 25
+    assert len(completed["target_split_manifests"]) == 25
+
+    manifest = manifest_dir / "repetition_0" / "fold_0" / "split_manifest.parquet"
+    manifest.write_bytes(manifest.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="source manifest changed"):
+        validate_completed_paired_run(output, require_aggregates=True)
+
+
 def test_mixed_source_manifest_seed_and_location_metadata_are_validated(tmp_path):
     root = mixed_source_run(tmp_path)
     manifest = root / "repetition_2" / "fold_3" / "split_manifest.parquet"

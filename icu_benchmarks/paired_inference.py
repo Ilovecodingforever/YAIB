@@ -858,10 +858,67 @@ def _fold_metrics(run_dir: Path) -> dict[tuple[int, int], dict[str, Any]]:
     return metrics
 
 
+def _validate_reconstructed_source_layout(run_dir: Path) -> None:
+    provenance_dir = Path(run_dir) / "reconstructed_source_splits"
+    expected_repetitions = {f"repetition_{repetition}" for repetition in range(PAIRED_REPETITIONS)}
+    actual_repetitions = {path.name for path in provenance_dir.iterdir() if path.is_dir()}
+    if actual_repetitions != expected_repetitions:
+        raise ValueError(f"Reconstructed source manifests must contain exactly repetitions 0-4 in {provenance_dir}")
+    for repetition in range(PAIRED_REPETITIONS):
+        repetition_dir = provenance_dir / f"repetition_{repetition}"
+        expected_folds = {f"fold_{fold}" for fold in range(PAIRED_FOLDS)}
+        actual_folds = {path.name for path in repetition_dir.iterdir() if path.is_dir()}
+        if actual_folds != expected_folds:
+            raise ValueError(
+                f"Reconstructed source manifests must contain exactly folds 0-4 at repetition {repetition}"
+            )
+        for fold in range(PAIRED_FOLDS):
+            manifest = repetition_dir / f"fold_{fold}" / "split_manifest.parquet"
+            if not manifest.is_file():
+                raise ValueError(f"Missing reconstructed source manifest: {manifest}")
+            _manifest_membership(manifest)
+
+
 def _validate_fold_layout(run_dir: Path) -> None:
+    metadata_path = Path(run_dir) / "paired_eval_metadata.json"
+    provenance_dir = Path(run_dir) / "reconstructed_source_splits"
+    allow_reconstructed = False
+    metadata = None
+    if provenance_dir.is_dir():
+        if not metadata_path.is_file():
+            raise ValueError(f"Unidentified reconstructed source-manifest directory: {provenance_dir}")
+        metadata = _read_json(metadata_path)
+        allow_reconstructed = (
+            metadata.get("source_manifest_mode") == "reconstructed"
+            and metadata.get("source_only_paired_eval") is True
+            and metadata.get("evaluation_protocol") == "cross_hospital_single"
+        )
+        if not allow_reconstructed:
+            raise ValueError(f"Unexpected reconstructed source-manifest directory: {provenance_dir}")
+        source_manifests = metadata.get("source_manifests")
+        expected_keys = {f"repetition_{repetition}/fold_{fold}" for repetition, fold in sorted(_expected_fold_keys())}
+        if not isinstance(source_manifests, dict) or set(source_manifests) != expected_keys:
+            raise ValueError(f"Reconstructed source-manifest provenance is incomplete: {run_dir}")
+        for key, identity in source_manifests.items():
+            repetition, fold = (int(part.split("_")[1]) for part in key.split("/"))
+            path = provenance_dir / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+            if not isinstance(identity, dict) or identity.get("path") != str(path.resolve()):
+                raise ValueError(f"Reconstructed source-manifest path changed: {key}")
+            if not path.is_file():
+                raise ValueError(f"Reconstructed source manifest changed: {key}")
+            if identity.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise ValueError(f"Reconstructed source manifest changed: {key}")
+        _validate_reconstructed_source_layout(run_dir)
+
+    if metadata_path.is_file():
+        metadata = _read_json(metadata_path)
+        if metadata.get("source_manifest_mode") == "reconstructed" and not provenance_dir.is_dir():
+            raise ValueError(f"Reconstructed source-manifest directory is missing: {provenance_dir}")
+
     expected_repetitions = {f"repetition_{repetition}" for repetition in range(PAIRED_REPETITIONS)}
     actual_repetitions = {path.name for path in Path(run_dir).iterdir() if path.is_dir()}
-    if actual_repetitions != expected_repetitions:
+    expected_layout = expected_repetitions | ({"reconstructed_source_splits"} if allow_reconstructed else set())
+    if actual_repetitions != expected_layout:
         raise ValueError(f"Paired output must contain exactly repetitions 0-4 in {run_dir}")
     for repetition in range(PAIRED_REPETITIONS):
         repetition_dir = Path(run_dir) / f"repetition_{repetition}"

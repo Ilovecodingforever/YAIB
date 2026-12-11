@@ -63,6 +63,16 @@ reconstructed manifests only in the evaluation output. These results use a
 separate `logs_paired_5x5_source_preprocessing` root; historical
 `logs_paired_5x5` results are not rewritten or reused.
 
+For historical source-only runs, reconstructed manifests are stored under
+`<evaluation-output>/reconstructed_source_splits/`, beside the five
+evaluation repetition directories. Metadata marks them as
+`source_manifest_mode: reconstructed`; the supplied seed is user-asserted
+and reconstruction-consistent with the supplied source cohort, but cannot be
+independently proven to match training when the original training manifests
+were not saved. Resumed evaluations validate the reconstructed manifest paths,
+hashes, and layout before reusing completed folds. The original training run
+and its checkpoints are never modified.
+
 Mixed-frequency runs recover and verify the common seed from the 25 saved
 source split manifests. Source-only single-frequency runs do the same when
 manifests exist; historical runs require the explicit verified seed described

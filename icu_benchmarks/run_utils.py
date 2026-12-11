@@ -402,7 +402,9 @@ def aggregate_results(log_dir: Path, execution_time: timedelta = None):
     aggregated = {}
     shap_values_test = []
     for repetition in log_dir.iterdir():
-        if repetition.is_dir():
+        # Historical source-only runs keep reconstructed manifests beside the
+        # five evaluation repetitions; they are provenance, not fold output.
+        if repetition.is_dir() and repetition.name != "reconstructed_source_splits":
             aggregated[repetition.name] = {}
             for fold_iter in repetition.iterdir():
                 aggregated[repetition.name][fold_iter.name] = {}

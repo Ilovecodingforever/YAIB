@@ -381,7 +381,10 @@ def main(my_args=tuple(sys.argv[1:])):
                         "source_seed_status": (
                             "manifest_based; recovered from saved source manifests"
                             if source_manifest_mode == "original"
-                            else "explicitly supplied; source manifests reconstructed and verified in output"
+                            else (
+                                "user-asserted; source manifests reconstructed consistently "
+                                "from the supplied seed and source cohort; not independently verified"
+                            )
                         ),
                         "manifest_based": True,
                     }
