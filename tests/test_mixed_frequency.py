@@ -167,6 +167,54 @@ def test_cross_hospital_preprocessing_is_source_only_and_target_ids_may_differ(t
     assert not first.test["15min"][Segment.features].equals(second.test["15min"][Segment.features])
 
 
+@pytest.mark.parametrize("pair", [("1h", "5min"), ("1h", "15min"), ("15min", "5min")])
+@pytest.mark.parametrize("test_frequency", ["1h", "15min", "5min"])
+def test_source_only_mixed_preprocessing_accepts_all_paired_test_views(tmp_path, pair, test_frequency):
+    source = {frequency: tmp_path / f"source_{frequency}" for frequency in set(pair)}
+    target = {frequency: tmp_path / f"target_{frequency}" for frequency in set(pair)}
+    for path in source.values():
+        write_view(path, range(12))
+    for path in target.values():
+        write_view(path, range(100, 112))
+    target_test = target.get(test_frequency, tmp_path / f"target_{test_frequency}")
+    if test_frequency not in target:
+        write_view(target_test, range(100, 112))
+
+    split = make_single_split_polars(
+        {Segment.outcome: pl.read_parquet(source[pair[0]] / "outc.parquet")},
+        VARS,
+        5,
+        0,
+        5,
+        0,
+        seed=17,
+    )
+    manifest = tmp_path / "source_manifest.parquet"
+    pl.DataFrame(
+        [
+            {"seed": 17, "repetition": 0, "fold": 0, "split": split_name, "stay_id": stay_id}
+            for split_name in ("train", "val", "test")
+            for stay_id in split[split_name][Segment.outcome]["stay_id"].to_list()
+        ]
+    ).write_parquet(manifest)
+
+    data, _ = preprocess_mixed_frequency_data_source_only(
+        source,
+        target,
+        target_test_frequency=test_frequency,
+        target_test_frequency_dir=target_test,
+        source_split_manifest_path=manifest,
+        target_split_manifest_path=tmp_path / "target_manifest.parquet",
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        target_split_seed=19,
+    )
+    assert test_frequency in data.test
+    assert set(data.test[test_frequency][Segment.outcome]["stay_id"]).issubset(set(range(100, 112)))
+
+
 def test_grud_evaluation_recovers_reference_means_from_source_checkpoint(tmp_path):
     source = tmp_path / "source"
     source.mkdir()

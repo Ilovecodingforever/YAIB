@@ -116,6 +116,15 @@ def build_parser() -> ArgumentParser:
         "mixed-frequency runs accept a training-run root.",
     )
     parser.add_argument(
+        "--source-only-paired-eval",
+        default=False,
+        action=BOA,
+        help=(
+            "Use source-training-partition-only preprocessing for single-frequency paired transfer; "
+            "requires --paired-fold-eval and is separate from historical target-fitted outputs."
+        ),
+    )
+    parser.add_argument(
         "--paired-source-seed",
         type=int,
         help=(
@@ -279,6 +288,8 @@ def parse_args(args: Sequence[str]) -> Namespace:
             )
     elif parsed.target_train_frequency_dirs is not None:
         parser.error("--target-train-frequency-dirs requires --cross-hospital-mixed-eval")
+    if parsed.source_only_paired_eval and (not parsed.paired_fold_eval or mixed_paired):
+        parser.error("--source-only-paired-eval requires non-mixed --paired-fold-eval")
     paired_options_used = any(
         value is not None
         for value in (
@@ -287,7 +298,7 @@ def parse_args(args: Sequence[str]) -> Namespace:
             parsed.paired_run_dir,
             parsed.target_train_frequency_dirs,
         )
-    )
+    ) or parsed.source_only_paired_eval
     if parsed.paired_fold_eval:
         if not parsed.eval:
             parser.error("--paired-fold-eval requires --eval or the evaluate command")

@@ -24,6 +24,7 @@ from icu_benchmarks.data.split_process_data import (
 
 PAIRED_PROTOCOL = "paired_5x5"
 MIXED_SOURCE_PREPROCESSING_PROTOCOL = "cross_hospital_mixed_source_preprocessing_v1"
+SINGLE_SOURCE_PREPROCESSING_PROTOCOL = "cross_hospital_single_source_preprocessing_v1"
 PAIRED_REPETITIONS = 5
 PAIRED_FOLDS = 5
 WEIGHT_FILES = ("model.ckpt", "model-v1.ckpt", "last.ckpt", "model.joblib", "last.joblib")
@@ -139,6 +140,15 @@ def recover_mixed_source_seed(source_dir: Path) -> tuple[Path, int]:
     return source_run, seeds.pop()
 
 
+def recover_source_seed(source_dir: Path) -> tuple[Path, int]:
+    """Recover a common seed from any complete 5x5 source run."""
+    source_run = source_run_from_dir(source_dir)
+    seeds = validate_mixed_source_manifests(source_run)
+    if len(seeds) != 1:
+        raise ValueError(f"Source split manifests contain inconsistent seeds: {sorted(seeds)}")
+    return source_run, seeds.pop()
+
+
 def validate_mixed_source_manifests(source_dir: Path) -> set[int]:
     """Validate every source manifest without using its seed for splitting."""
     source_run = source_run_from_dir(source_dir)
@@ -244,10 +254,23 @@ def validate_mixed_target_frequency_views(
             raise ValueError(
                 f"Target frequency {frequency!r} has different stay IDs or labels from the canonical target view."
             )
-    payload = {
-        frequency: outcome.select([group, label]).sort(group).to_dict(as_series=False)
-        for frequency, outcome in sorted(outcomes.items())
-    }
+    # Compute this once at request construction time.  It identifies both the
+    # target directory/view and the actual processed inputs, rather than only
+    # the outcome cohort, without repeating a full-data hash per fold.
+    payload = {}
+    for frequency, directory in sorted(frequency_dirs.items()):
+        files = {}
+        for segment, filename in sorted((file_names or {}).items(), key=lambda item: str(item[0])):
+            path = Path(directory) / filename
+            files[str(segment)] = {
+                "path": str(path.resolve()),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+            }
+        payload[frequency] = {
+            "directory": str(Path(directory).resolve()),
+            "files": files,
+            "outcomes": outcomes[frequency].select([group, label]).sort(group).to_dict(as_series=False),
+        }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
@@ -362,6 +385,8 @@ def _request_metadata(
     target_train_frequency_dirs: dict[str, Path] | None = None,
     target_split_seed: int | None = None,
     target_frequency_view_fingerprint: str | None = None,
+    source_preprocessing_input_fingerprint: str | None = None,
+    source_only_paired_eval: bool = False,
 ) -> dict[str, Any]:
     metadata = {
         "protocol": PAIRED_PROTOCOL,
@@ -433,6 +458,22 @@ def _request_metadata(
                 "target_split_repetitions": PAIRED_REPETITIONS,
                 "target_split_folds": PAIRED_FOLDS,
                 "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+                "source_preprocessing_input_fingerprint": source_preprocessing_input_fingerprint,
+            }
+        )
+    if source_only_paired_eval:
+        metadata.update(
+            {
+                "evaluation_protocol": "cross_hospital_single",
+                "source_only_paired_eval": True,
+                "preprocessing_protocol": SINGLE_SOURCE_PREPROCESSING_PROTOCOL,
+                "preprocessing_fit": "source_training_partition_only",
+                "target_split_seed": int(target_split_seed),
+                "target_split_protocol": "make_single_split_polars",
+                "target_split_repetitions": PAIRED_REPETITIONS,
+                "target_split_folds": PAIRED_FOLDS,
+                "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+                "source_preprocessing_input_fingerprint": source_preprocessing_input_fingerprint,
             }
         )
     return metadata
@@ -457,6 +498,8 @@ def prepare_paired_run(
     target_train_frequency_dirs: dict[str, Path] | None = None,
     target_split_seed: int | None = None,
     target_frequency_view_fingerprint: str | None = None,
+    source_preprocessing_input_fingerprint: str | None = None,
+    source_only_paired_eval: bool = False,
 ) -> dict[str, Any]:
     """Create or validate a resumable paired output directory."""
     run_dir = Path(run_dir)
@@ -477,6 +520,8 @@ def prepare_paired_run(
         target_train_frequency_dirs=target_train_frequency_dirs,
         target_split_seed=target_split_seed,
         target_frequency_view_fingerprint=target_frequency_view_fingerprint,
+        source_preprocessing_input_fingerprint=source_preprocessing_input_fingerprint,
+        source_only_paired_eval=source_only_paired_eval,
     )
     metadata_path = run_dir / "paired_eval_metadata.json"
     if run_dir.exists() and any(run_dir.iterdir()):
@@ -527,13 +572,16 @@ def validate_cross_hospital_metadata(
     *,
     target_split_seed: int,
     target_frequency_view_fingerprint: str,
+    source_only: bool = False,
 ) -> None:
     """Validate persisted cross-hospital split identity before resuming a run."""
+    protocol = SINGLE_SOURCE_PREPROCESSING_PROTOCOL if source_only else MIXED_SOURCE_PREPROCESSING_PROTOCOL
+    evaluation_protocol = "cross_hospital_single" if source_only else "cross_hospital_mixed"
     metadata_path = Path(run_dir) / "paired_eval_metadata.json"
     metadata = _read_json(metadata_path)
-    if metadata.get("evaluation_protocol") not in ("cross_hospital_mixed", MIXED_SOURCE_PREPROCESSING_PROTOCOL):
+    if metadata.get("evaluation_protocol") not in (evaluation_protocol, protocol):
         raise ValueError(f"Existing paired output is not a cross-hospital mixed evaluation: {run_dir}")
-    if metadata.get("preprocessing_protocol") != MIXED_SOURCE_PREPROCESSING_PROTOCOL:
+    if metadata.get("preprocessing_protocol") != protocol:
         raise ValueError(f"Existing paired output does not use source-only preprocessing: {run_dir}")
     if metadata.get("preprocessing_fit") != "source_training_partition_only":
         raise ValueError(f"Existing paired output has an incompatible preprocessing fit policy: {run_dir}")
@@ -561,13 +609,17 @@ def validate_cross_hospital_metadata(
             raise ValueError(f"Existing target split manifest metadata changed: {key}")
 
 
-def finalize_cross_hospital_metadata(run_dir: Path, *, target_split_seed: int) -> dict[str, Any]:
+def finalize_cross_hospital_metadata(
+    run_dir: Path, *, target_split_seed: int, source_only: bool = False
+) -> dict[str, Any]:
     """Record target-hospital manifest identities after all folds have materialized."""
     metadata_path = Path(run_dir) / "paired_eval_metadata.json"
     metadata = _read_json(metadata_path)
-    if metadata.get("evaluation_protocol") not in ("cross_hospital_mixed", MIXED_SOURCE_PREPROCESSING_PROTOCOL):
+    protocol = SINGLE_SOURCE_PREPROCESSING_PROTOCOL if source_only else MIXED_SOURCE_PREPROCESSING_PROTOCOL
+    evaluation_protocol = "cross_hospital_single" if source_only else "cross_hospital_mixed"
+    if metadata.get("evaluation_protocol") not in (evaluation_protocol, protocol):
         raise ValueError(f"Cannot finalize non-cross-hospital paired output: {run_dir}")
-    if metadata.get("preprocessing_protocol") != MIXED_SOURCE_PREPROCESSING_PROTOCOL:
+    if metadata.get("preprocessing_protocol") != protocol:
         raise ValueError(f"Cannot finalize target-fitted cross-hospital output: {run_dir}")
     metadata["target_split_manifests"] = _target_split_manifest_metadata(run_dir, target_split_seed)
     metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
@@ -590,6 +642,38 @@ def mixed_preprocessing_fold_is_valid(
         metadata = _read_json(path)
         return (
             metadata.get("protocol") == MIXED_SOURCE_PREPROCESSING_PROTOCOL
+            and metadata.get("source_training_run") == str(Path(source_run).resolve())
+            and metadata.get("source_fold") == f"repetition_{repetition}/fold_{fold}"
+            and metadata.get("source_manifest") == str(source_manifest.resolve())
+            and metadata.get("source_manifest_sha256") == hashlib.sha256(source_manifest.read_bytes()).hexdigest()
+            and metadata.get("fit_splits") == ["train"]
+            and metadata.get("target_data_used_for_fit") is False
+            and isinstance(metadata.get("recipe_sha256"), str)
+            and len(metadata["recipe_sha256"]) == 64
+            and (
+                source_input_fingerprint is None
+                or metadata.get("source_input_fingerprint") == source_input_fingerprint
+            )
+        )
+    except (OSError, TypeError, ValueError, KeyError):
+        return False
+
+
+def single_preprocessing_fold_is_valid(
+    fold_dir: Path,
+    source_run: Path,
+    repetition: int,
+    fold: int,
+    source_input_fingerprint: str | None = None,
+) -> bool:
+    path = Path(fold_dir) / "single_preprocessing.json"
+    source_manifest = Path(source_run) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+    if not path.is_file() or not source_manifest.is_file():
+        return False
+    try:
+        metadata = _read_json(path)
+        return (
+            metadata.get("protocol") == SINGLE_SOURCE_PREPROCESSING_PROTOCOL
             and metadata.get("source_training_run") == str(Path(source_run).resolve())
             and metadata.get("source_fold") == f"repetition_{repetition}/fold_{fold}"
             and metadata.get("source_manifest") == str(source_manifest.resolve())

@@ -38,6 +38,7 @@ ROOT="${ROOT:-/heinz-georgenas/users/mingzhul/Simultaneous-EHR/yaib}"
 LOGS="${LOGS:-$ROOT/logs}"
 DATA_ROOT="${DATA_ROOT:-$ROOT/data/mortality24}"
 PAIRED_LOGS="${PAIRED_LOGS:-$ROOT/logs_mixed_paired_5x5_manifest}"
+CROSS_PAIRED_LOGS="${CROSS_PAIRED_LOGS:-$ROOT/logs_mixed_paired_5x5_source_preprocessing}"
 TASK="${TASK:-Mortality24}"
 TASK_CONFIG="${TASK_CONFIG:-BinaryClassification}"
 EVAL_SEED="${EVAL_SEED:-1234}"  # RNG setting only; NOT used to choose patients
@@ -225,6 +226,10 @@ for hospital in $HOSPITALS; do
     case "$target_hospital" in hirid|miiv) ;; *) echo "ERROR: unsupported target hospital: $target_hospital" >&2; exit 2 ;; esac
     cross_hospital=0
     [[ "$hospital" == "$target_hospital" ]] || cross_hospital=1
+  paired_logs_root="$PAIRED_LOGS"
+  if (( cross_hospital )); then
+    paired_logs_root="$CROSS_PAIRED_LOGS"
+  fi
   for config_dir in "$LOGS/${hospital}_mixed"/"${hospital}_mixed_"*; do
     [[ -d "$config_dir" ]] || continue
     source_config="$(basename "$config_dir")"
@@ -266,7 +271,7 @@ for hospital in $HOSPITALS; do
             failed=$((failed + 1))
             continue
           fi
-          output="$PAIRED_LOGS/${hospital}_mixed/$source_config/$TASK/$model/$run_tag/$target"
+          output="$paired_logs_root/${hospital}_mixed/$source_config/$TASK/$model/$run_tag/$target"
           target_train_args=()
           if (( cross_hospital )); then
             for train_frequency in ${pair//_/ }; do
@@ -283,7 +288,7 @@ for hospital in $HOSPITALS; do
             -d "$target_dir" -n "$target" -t "$TASK_CONFIG" -tn "$TASK" -m "$model" \
             -sn "$source_config" --source-dir "$run_dir" --paired-fold-eval \
             --test-frequency-dir "$freq=$target_dir" \
-            --paired-run-dir "$output" -l "$PAIRED_LOGS" -s "$EVAL_SEED")
+            --paired-run-dir "$output" -l "$paired_logs_root" -s "$EVAL_SEED")
           if (( cross_hospital )); then
             cmd+=(--cross-hospital-mixed-eval --target-train-frequency-dirs "${target_train_args[@]}")
           fi

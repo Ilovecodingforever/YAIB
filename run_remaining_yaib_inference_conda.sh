@@ -7,6 +7,7 @@ SOURCE_DATASETS="${SOURCE_DATASETS:-hirid hirid_15min hirid_5min miiv miiv_15min
 TARGET_DATASETS="${TARGET_DATASETS:-hirid hirid_15min hirid_5min miiv miiv_15min miiv_5min}"
 INCLUDE_MATCHED="${INCLUDE_MATCHED:-1}"
 ONLY="${ONLY:-}" # source:model:target, for one selected configuration
+SOURCE_ONLY_TRANSFER="${SOURCE_ONLY_TRANSFER:-0}" # opt in to source-only preprocessing for cross-hospital transfer
 # One explicit source-seed assertion applies to every selected source run.
 # Run separate subsets when source runs were created with different seeds.
 SEED="${SEED:-}"
@@ -16,6 +17,7 @@ ROOT="${ROOT:-/heinz-georgenas/users/mingzhul/Simultaneous-EHR/yaib}"
 LOGS="${LOGS:-$ROOT/logs}"
 DATA_ROOT="${DATA_ROOT:-$ROOT/data/mortality24}"
 PAIRED_LOGS="${PAIRED_LOGS:-$ROOT/logs_paired_5x5}"
+CROSS_PAIRED_LOGS="${CROSS_PAIRED_LOGS:-$ROOT/logs_paired_5x5_source_preprocessing}"
 TASK="${TASK:-Mortality24}"
 CPU="${CPU:-0}"
 
@@ -29,6 +31,9 @@ if [[ "$DRY_RUN" != "1" && -z "$SEED" ]]; then
 fi
 if [[ "$CPU" != 0 && "$CPU" != 1 ]]; then
   echo "ERROR: CPU must be 0 or 1" >&2; exit 2
+fi
+if [[ "$SOURCE_ONLY_TRANSFER" != 0 && "$SOURCE_ONLY_TRANSFER" != 1 ]]; then
+  echo "ERROR: SOURCE_ONLY_TRANSFER must be 0 or 1" >&2; exit 2
 fi
 contains() {
   local haystack=" $1 " needle=" $2 "
@@ -99,7 +104,11 @@ run_eval() {
   local model="$1" source="$2" target="$3" source_run="$4"
   local source_data="$DATA_ROOT/$source" target_data="$DATA_ROOT/$target"
   local checkpoint="$source_run/repetition_0/fold_0"
-  local output="$PAIRED_LOGS/$target/$TASK/$model/_from_$source/paired_5x5/$(basename "$source_run")"
+  local paired_logs_root="$PAIRED_LOGS"
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+    paired_logs_root="$CROSS_PAIRED_LOGS"
+  fi
+  local output="$paired_logs_root/$target/$TASK/$model/_from_$source/paired_5x5/$(basename "$source_run")"
   local seed_arg="${SEED:-<verified-source-seed>}"
   local cmd
 
@@ -114,7 +123,9 @@ run_eval() {
     return 0
   fi
   local output_status="new"
-  if [[ -n "$SEED" ]]; then
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+    output_status="resume" # The CLI performs source-only provenance validation.
+  elif [[ -n "$SEED" ]]; then
     if ! output_status="$(paired_output_status "$output" "$source_run" "$source" "$target" "$model" "$SEED")"; then
       echo "ERROR: paired output metadata is incompatible or unreadable: $output" >&2
       return 1
@@ -128,9 +139,12 @@ run_eval() {
   cmd=("$YAIB_CLI" --eval --paired-fold-eval
     -d "$target_data" -t BinaryClassification -tn "$TASK" -m "$model"
     -s "$seed_arg" --paired-source-seed "$seed_arg"
-    -l "$PAIRED_LOGS" -sn "$source" -n "$target"
+    -l "$paired_logs_root" -sn "$source" -n "$target"
     --source-dir "$checkpoint" --paired-source-data-dir "$source_data"
     --paired-run-dir "$output")
+  if [[ "$SOURCE_ONLY_TRANSFER" == 1 && "$source" != "$target" ]]; then
+    cmd+=(--source-only-paired-eval)
+  fi
   if [[ "$CPU" == 1 ]]; then
     cmd+=(--cpu)
   fi

@@ -61,6 +61,9 @@ def preprocess_data(
     target_transform: Optional[TargetTransform] = None,
     split_reference_outcomes_path: Optional[Path | str] = None,
     split_manifest_path: Optional[Path | str] = None,
+    source_split_manifest_path: Optional[Path | str] = None,
+    preprocessor_instance: Optional[Preprocessor] = None,
+    fit_preprocessor: bool = True,
 ) -> tuple[dict[str, dict[str, pl.DataFrame]], Optional[TargetTransform]]:
     """
     Perform loading, splitting, imputing and normalising of task data.
@@ -157,11 +160,12 @@ def preprocess_data(
         f"v2_s_{seed}_r_{repetition_index}of{cv_repetitions}_f_{fold_index}of{cv_folds}"
         f"_t_{train_size}_d_{debug}_full_{complete_train}"
     )
-    preprocessor_instance: Preprocessor = preprocessor(
-        use_static_features=use_static,
-        vars_to_exclude=vars_to_exclude,
-    )
-    if isinstance(preprocessor_instance, PandasClassificationPreprocessor):
+    if preprocessor_instance is None:
+        preprocessor_instance = preprocessor(
+            use_static_features=use_static,
+            vars_to_exclude=vars_to_exclude,
+        )
+    if isinstance(preprocessor_instance, PandasClassificationPreprocessor) and fit_preprocessor:
         preprocessor_instance.set_imputation_model(pretrained_imputation_model)
 
     preprocessor_instance.target_transform = target_transform
@@ -224,19 +228,28 @@ def preprocess_data(
     # Generate the splits
     logging.info("Generating splits.")
     if not complete_train:
-        sanitized_data = make_single_split_polars(
-            sanitized_data,
-            vars,
-            cv_repetitions,
-            repetition_index,
-            cv_folds,
-            fold_index,
-            train_size=train_size,
-            seed=seed,
-            debug=debug,
-            runmode=runmode,
-            split_reference_outcomes=reference_outcomes,
-        )
+        if source_split_manifest_path is not None:
+            sanitized_data = make_manifest_split_polars(
+                sanitized_data,
+                vars,
+                source_split_manifest_path,
+                expected_repetition=repetition_index,
+                expected_fold=fold_index,
+            )
+        else:
+            sanitized_data = make_single_split_polars(
+                sanitized_data,
+                vars,
+                cv_repetitions,
+                repetition_index,
+                cv_folds,
+                fold_index,
+                train_size=train_size,
+                seed=seed,
+                debug=debug,
+                runmode=runmode,
+                split_reference_outcomes=reference_outcomes,
+            )
     else:
         # If full train is set, we use all data for training/validation
         sanitized_data = make_train_val_polars(
@@ -249,7 +262,14 @@ def preprocess_data(
             split_reference_outcomes=reference_outcomes,
         )
 
-    if split_manifest_path is not None and reference_identity is not None:
+    if split_manifest_path is not None and reference_identity is None:
+        reference_identity = {
+            "path": str((data_dir / file_names[DataSegment.outcome]).resolve()),
+            "sha256": _manifest_reference_hash(
+                data[DataSegment.outcome], vars
+            ),
+        }
+    if split_manifest_path is not None and reference_identity is not None and source_split_manifest_path is None:
         write_split_manifest(
             split_manifest_path,
             sanitized_data,
@@ -262,7 +282,11 @@ def preprocess_data(
 
     # Apply preprocessing
     start = timer()
-    sanitized_data = preprocessor_instance.apply(sanitized_data, vars)
+    sanitized_data = (
+        preprocessor_instance.apply(sanitized_data, vars)
+        if fit_preprocessor
+        else preprocessor_instance.apply_fitted(sanitized_data, vars)
+    )
     end = timer()
     logging.info(f"Preprocessing took {end - start:.2f} seconds.")
     logging.info(f"Checking for NaNs and nulls in {data.keys()}.")
@@ -293,6 +317,69 @@ def preprocess_data(
     logging.info("Finished preprocessing.")
 
     return sanitized_data, preprocessor_instance.target_transform
+
+
+def preprocess_data_source_only(
+    source_data_dir: Path,
+    target_data_dir: Path,
+    *,
+    source_split_manifest_path: Path | str,
+    target_split_manifest_path: Path | str,
+    target_existing_split_manifest_path: Path | str | None = None,
+    file_names: dict[str, str],
+    preprocessor: type[PolarsClassificationPreprocessor],
+    use_static: bool,
+    vars: dict[str, str | list[str]],
+    target_split_seed: int = 42,
+    cv_repetitions: int = 5,
+    repetition_index: int = 0,
+    cv_folds: int = 5,
+    fold_index: int = 0,
+    train_size: Optional[float] = None,
+    debug: bool = False,
+    label: Optional[str] = None,
+) -> tuple[dict[str, dict[str, pl.DataFrame]], Preprocessor]:
+    """Fit the ordinary single-frequency recipe on source train rows only."""
+    fitted = preprocessor(use_static_features=use_static)
+    preprocess_data(
+        source_data_dir,
+        file_names=file_names,
+        preprocessor=preprocessor,
+        preprocessor_instance=fitted,
+        fit_preprocessor=True,
+        use_static=use_static,
+        vars=vars,
+        seed=target_split_seed,
+        cv_repetitions=cv_repetitions,
+        repetition_index=repetition_index,
+        cv_folds=cv_folds,
+        fold_index=fold_index,
+        train_size=train_size,
+        debug=debug,
+        label=label,
+        split_manifest_path=source_split_manifest_path,
+        source_split_manifest_path=source_split_manifest_path,
+    )
+    target, _ = preprocess_data(
+        target_data_dir,
+        file_names=file_names,
+        preprocessor=preprocessor,
+        preprocessor_instance=fitted,
+        fit_preprocessor=False,
+        use_static=use_static,
+        vars=vars,
+        seed=target_split_seed,
+        cv_repetitions=cv_repetitions,
+        repetition_index=repetition_index,
+        cv_folds=cv_folds,
+        fold_index=fold_index,
+        train_size=train_size,
+        debug=debug,
+        label=label,
+        split_manifest_path=target_split_manifest_path,
+        source_split_manifest_path=target_existing_split_manifest_path,
+    )
+    return target, fitted
 
 
 def preprocess_mixed_frequency_data(
@@ -613,7 +700,10 @@ def preprocess_mixed_frequency_data_source_only(
         label=label,
         split_manifest_path=target_split_manifest_path,
         include_test_frequency=True,
-        allow_test_frequency_overlap=False,
+        # The paired test view may be one of the source model's two training
+        # frequencies. It is still a separate test representation; the
+        # fitted preprocessor is never refit on target rows.
+        allow_test_frequency_overlap=True,
         source_split_manifest_path=target_existing_split_manifest_path,
     )
     return target, fitted

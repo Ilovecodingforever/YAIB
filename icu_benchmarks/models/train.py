@@ -121,6 +121,7 @@ def train_common(
     persistent_workers: bool = False,
     target_transform: Optional[TargetTransform] = None,
     mixed_seed: int = 0,
+    source_only_preprocessing: bool = False,
     profiler: Optional[RuntimeProfiler] = None,
 ):
     """Common wrapper to train all benchmarked models.
@@ -304,11 +305,25 @@ def train_common(
             model_kwargs["reference_means"] = reference_means
         model: DLModel | MLModelClassifier | MLModelRegression = model(**model_kwargs)
 
-    model.target_transform = target_transform
-    if target_transform is not None:
+    source_evaluation = bool(load_weights and eval_only and source_only_preprocessing)
+    if source_evaluation:
+        source_columns = getattr(model, "trained_columns", None)
+        target_columns = train_dataset.get_feature_names()
+        if source_columns is None:
+            raise ValueError(
+                "Source checkpoint has no trained-column schema; refusing to evaluate it with target-derived metadata."
+            )
+        if list(source_columns) != list(target_columns):
+            raise ValueError("Target feature names/order do not match the source checkpoint schema.")
+        if target_transform is not None and model.target_transform != target_transform:
+            raise ValueError("Model and source-only preprocessing target transforms do not match.")
+    else:
+        model.target_transform = target_transform
+    if target_transform is not None and not source_evaluation:
         target_transform.save(log_dir)
-    model.set_weight(weight, train_dataset)
-    model.set_trained_columns(train_dataset.get_feature_names())
+    if not source_evaluation:
+        model.set_weight(weight, train_dataset)
+        model.set_trained_columns(train_dataset.get_feature_names())
     loggers = [TensorBoardLogger(log_dir), JSONMetricsLogger(log_dir)]
     devices = max(torch.cuda.device_count(), 1)
 
@@ -403,7 +418,9 @@ def train_common(
         else DataLoader([test_dataset.to_tensor()], batch_size=1)
     )
 
-    model.set_weight("balanced", train_dataset)
+    # Do not derive source model state from target labels during evaluation.
+    if not source_evaluation:
+        model.set_weight("balanced", train_dataset)
     score_name = "test/MSE_native" if mode == RunMode.regression else "test/loss"
     # EarlyStopping does not restore weights, so test a trained DL model on its best validation checkpoint
     ckpt_path = "best" if model.requires_backprop and not eval_only else None

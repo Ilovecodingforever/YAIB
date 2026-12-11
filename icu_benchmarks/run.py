@@ -23,8 +23,10 @@ from icu_benchmarks.paired_inference import (
     mark_paired_complete,
     source_run_from_dir,
     recover_mixed_source_seed,
+    recover_source_seed,
     validate_cross_hospital_metadata,
     validate_mixed_target_frequency_views,
+    source_preprocessing_input_fingerprint,
     finalize_cross_hospital_metadata,
     validate_mixed_source_manifests,
 )
@@ -179,6 +181,7 @@ def main(my_args=tuple(sys.argv[1:])):
     source_dir = args.source_dir
     source_mixed_frequency_dirs = None
     paired_fold_eval = args.paired_fold_eval
+    source_only_paired_eval = args.source_only_paired_eval
     if paired_fold_eval and args.source_name is None and args.test_frequency_dir is not None:
         source_run = source_run_from_dir(source_dir)
         if len(source_run.parents) > 2 and source_run.parents[1].name in {args.task, args.task_name}:
@@ -292,10 +295,14 @@ def main(my_args=tuple(sys.argv[1:])):
                         file_names,
                         vars,
                     )
+                    source_preprocessing_fingerprint = source_preprocessing_input_fingerprint(
+                        source_train_dirs, file_names
+                    )
                 else:
                     target_split_seed = None
                     target_train_frequency_dirs = None
                     target_frequency_view_fingerprint = None
+                    source_preprocessing_fingerprint = None
             else:
                 source_data_dir = args.paired_source_data_dir
                 target_data_dir = data_dir
@@ -305,6 +312,19 @@ def main(my_args=tuple(sys.argv[1:])):
                 target_split_seed = None
                 target_train_frequency_dirs = None
                 target_frequency_view_fingerprint = None
+                if source_only_paired_eval:
+                    _, recovered_seed = recover_source_seed(source_dir)
+                    if paired_source_seed != recovered_seed:
+                        raise ValueError(
+                            "--paired-source-seed does not match the seed recovered from source split manifests"
+                        )
+                    target_split_seed = recovered_seed
+                    target_frequency_view_fingerprint = source_preprocessing_input_fingerprint(
+                        {"target": target_data_dir}, file_names
+                    )
+                    source_preprocessing_fingerprint = source_preprocessing_input_fingerprint(
+                        {"source": source_data_dir}, file_names
+                    )
             if not mixed_paired:
                 validate_alignment(
                     source_data_dir,
@@ -330,7 +350,13 @@ def main(my_args=tuple(sys.argv[1:])):
                     "manifest_based": True,
                 }
             else:
-                target_split_seed = None
+                if not source_only_paired_eval:
+                    target_split_seed = None
+                if source_only_paired_eval:
+                    paired_metadata = {
+                        "source_seed_status": "manifest_based; recovered source seed used for target-hospital splits",
+                        "manifest_based": True,
+                    }
             prepare_kwargs = dict(paired_metadata)
             if args.cross_hospital_mixed_eval:
                 prepare_kwargs.update(
@@ -339,6 +365,16 @@ def main(my_args=tuple(sys.argv[1:])):
                         "target_train_frequency_dirs": target_train_frequency_dirs,
                         "target_split_seed": target_split_seed,
                         "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+                        "source_preprocessing_input_fingerprint": source_preprocessing_fingerprint,
+                    }
+                )
+            if source_only_paired_eval:
+                prepare_kwargs.update(
+                    {
+                        "source_only_paired_eval": True,
+                        "target_split_seed": target_split_seed,
+                        "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+                        "source_preprocessing_input_fingerprint": source_preprocessing_fingerprint,
                     }
                 )
             prepare_paired_run(
@@ -358,6 +394,13 @@ def main(my_args=tuple(sys.argv[1:])):
                     run_dir,
                     target_split_seed=target_split_seed,
                     target_frequency_view_fingerprint=target_frequency_view_fingerprint,
+                )
+            if source_only_paired_eval:
+                validate_cross_hospital_metadata(
+                    run_dir,
+                    target_split_seed=target_split_seed,
+                    target_frequency_view_fingerprint=target_frequency_view_fingerprint,
+                    source_only=True,
                 )
         else:
             run_dir = create_run_dir(log_dir)
@@ -429,8 +472,10 @@ def main(my_args=tuple(sys.argv[1:])):
         wandb=args.wandb_sweep,
         complete_train=args.complete_train,
         paired_fold_eval=paired_fold_eval,
+        source_only_paired_eval=source_only_paired_eval,
         cross_hospital_mixed_eval=args.cross_hospital_mixed_eval,
-        target_split_seed=target_split_seed if paired_fold_eval and mixed_paired else None,
+        target_split_seed=target_split_seed if paired_fold_eval and (mixed_paired or source_only_paired_eval) else None,
+        source_data_dir=source_data_dir if paired_fold_eval and source_only_paired_eval else None,
         source_train_frequency_dirs=source_mixed_frequency_dirs,
         profile=args.profile,
         profile_interval_seconds=args.profile_interval,
@@ -449,6 +494,8 @@ def main(my_args=tuple(sys.argv[1:])):
             validate_completed_paired_run(run_dir, require_aggregates=True)
             if args.cross_hospital_mixed_eval:
                 finalize_cross_hospital_metadata(run_dir, target_split_seed=target_split_seed)
+            if source_only_paired_eval:
+                finalize_cross_hospital_metadata(run_dir, target_split_seed=target_split_seed, source_only=True)
             mark_paired_complete(run_dir)
     except Exception as e:
         if paired_fold_eval:

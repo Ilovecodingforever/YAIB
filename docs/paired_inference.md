@@ -47,13 +47,17 @@ protocol and is not resumable as a corrected run. Corrected outputs carry the
 explicit preprocessing protocol identifier and must use a new output location
 or be regenerated after an incompatibility error.
 
-The source seed is not present in the current saved Gin or Lightning metadata.
-Provide the seed assertion explicitly with both `--seed` and
-`--paired-source-seed`; the CLI rejects mismatches. The recorded
-`source_seed_status` is therefore user-supplied and unverified by source
-artifacts, not an automatically recovered seed. The workflow's single `SEED`
-value applies to every selected source run; run separate source subsets when
-their training seeds differ.
+The same source-only rule is available for single-frequency transfer with
+`--source-only-paired-eval`. It requires all 25 source split manifests and
+reconstructs the ordinary single-frequency recipe from each source training
+partition before applying it to the target hospital. These results use a
+separate `logs_paired_5x5_source_preprocessing` root; historical
+`logs_paired_5x5` results are not rewritten or reused.
+
+Mixed-frequency and source-only single-frequency runs recover and verify the
+common seed from the 25 saved source split manifests. Legacy single-frequency
+commands without `--source-only-paired-eval` retain their explicit
+`--paired-source-seed` behavior and historical outputs.
 
 The executable examples below use `SEED=0` only as a concrete example. Replace
 it with the seed asserted for the selected source run before launching.
@@ -138,5 +142,20 @@ For MIMIC-IV to HiRID:
 ```bash
 CPU=1 DRY_RUN=0 HOSPITALS=miiv TARGET_HOSPITALS=hirid \
   MODELS="LSTM GRUD" bash ./run_remaining_yaib_mixed_inference_conda.sh
+
+For single-frequency source-only transfer, opt in explicitly; this keeps the
+historical launcher default unchanged:
+
+```bash
+CPU=1 DRY_RUN=0 SOURCE_ONLY_TRANSFER=1 SEED=1234 \
+  SOURCE_DATASETS=hirid TARGET_DATASETS=miiv \
+  MODELS="LSTM GRUD" bash ./run_remaining_yaib_inference_conda.sh
+```
+
+The source-only preprocessing fit uses source train patients only. Target
+train/validation/test patients are transformed with that fitted recipe, and
+GRU-D means come from the source checkpoint. A missing source schema, source
+manifest, or source GRU-D means fails clearly instead of deriving state from
+target data.
 ```
 
