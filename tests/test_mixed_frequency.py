@@ -211,6 +211,50 @@ def test_splits_align_and_manifest_is_written(tmp_path):
     assert manifest.exists()
 
 
+def test_cross_hospital_target_views_reuse_single_frequency_split_protocol(tmp_path):
+    target_dirs = {
+        frequency: tmp_path / name
+        for frequency, name in (("1h", "miiv"), ("5min", "miiv_5min"), ("15min", "miiv_15min"))
+    }
+    target_ids = range(100, 112)
+    for path in target_dirs.values():
+        write_view(path, target_ids)
+    manifest = tmp_path / "cross" / "split_manifest.parquet"
+    observed = preprocess_mixed_frequency_data(
+        {"1h": target_dirs["1h"], "5min": target_dirs["5min"]},
+        test_frequency="15min",
+        test_frequency_dir=target_dirs["15min"],
+        file_names=FILES,
+        preprocessor=PolarsClassificationPreprocessor,
+        use_static=True,
+        vars=VARS,
+        seed=17,
+        cv_repetitions=5,
+        cv_folds=5,
+        repetition_index=0,
+        fold_index=0,
+        split_manifest_path=manifest,
+    )
+    expected = make_single_split_polars(
+        {Segment.outcome: pl.DataFrame({"stay_id": list(target_ids), "label": [value % 2 for value in target_ids]})},
+        VARS,
+        5,
+        0,
+        5,
+        0,
+        seed=17,
+    )
+    for split in (Split.train, Split.val, Split.test):
+        expected_ids = set(expected[split][Segment.outcome]["stay_id"].to_list())
+        observed_ids = set(
+            view_dataset(
+                observed.views[split]["15min" if split == Split.test else "1h"], split
+            )._stay_order
+        )
+        assert observed_ids == expected_ids
+    assert manifest.exists()
+
+
 @pytest.mark.parametrize(
     ("training", "test_frequency"),
     [(("1h", "5min"), "15min"), (("1h", "15min"), "5min"), (("5min", "15min"), "1h")],

@@ -22,6 +22,10 @@ from icu_benchmarks.paired_inference import (
     validate_source_run,
     mark_paired_complete,
     source_run_from_dir,
+    recover_mixed_source_seed,
+    validate_cross_hospital_metadata,
+    validate_mixed_target_frequency_views,
+    finalize_cross_hospital_metadata,
     validate_mixed_source_manifests,
 )
 from icu_benchmarks.run_utils import (
@@ -96,28 +100,45 @@ def _apply_target_split_reference(args, source_config_loaded: bool) -> None:
 
 
 def _bind_mixed_frequency_assignments(
-    args, source_config_loaded: bool = False, paired_fold_eval: bool = False
+    args,
+    source_config_loaded: bool = False,
+    paired_fold_eval: bool = False,
+    cross_hospital_mixed_eval: bool = False,
 ) -> bool:
     configured = _configured_mixed_frequency_assignments()
     if source_config_loaded and paired_fold_eval and (
-        args.train_frequency_dirs is not None or args.test_frequency_dir is not None
+        args.train_frequency_dirs is not None
+        or getattr(args, "target_train_frequency_dirs", None) is not None
+        or args.test_frequency_dir is not None
     ):
         if configured is None:
             raise ValueError("Mixed-frequency paired evaluation requires mixed-frequency assignments in the source config")
-        train_dirs, _, _ = configured
-        if args.train_frequency_dirs is not None:
-            requested = {key: str(path.expanduser().resolve()) for key, path in args.train_frequency_dirs.items()}
-            configured_paths = {key: str(Path(path).expanduser().resolve()) for key, path in train_dirs.items()}
-            if requested != configured_paths:
-                raise ValueError("Paired evaluation cannot change the source training-frequency assignments")
+        source_train_dirs, _, _ = configured
+        if cross_hospital_mixed_eval:
+            target_train_dirs = getattr(args, "target_train_frequency_dirs", None)
+            if target_train_dirs is None:
+                raise ValueError("Cross-hospital mixed evaluation requires target training-frequency directories")
+            if set(target_train_dirs) != set(source_train_dirs):
+                raise ValueError(
+                    "Target training-frequency assignments must use the same frequency keys as the source run"
+                )
+        elif getattr(args, "target_train_frequency_dirs", None) is not None:
+            raise ValueError("Target training-frequency directories require cross-hospital mixed evaluation")
+        else:
+            target_train_dirs = args.train_frequency_dirs or source_train_dirs
+            if args.train_frequency_dirs is not None:
+                requested = {key: str(path.expanduser().resolve()) for key, path in args.train_frequency_dirs.items()}
+                configured_paths = {key: str(Path(path).expanduser().resolve()) for key, path in source_train_dirs.items()}
+                if requested != configured_paths:
+                    raise ValueError("Paired evaluation cannot change the source training-frequency assignments")
         if args.test_frequency_dir is None:
             raise ValueError("Mixed-frequency paired evaluation requires --test-frequency-dir")
         if args.paired_source_seed is not None:
             raise ValueError("--paired-source-seed is not supported for manifest-based mixed-frequency evaluation")
         validate_mixed_source_manifests(args.source_dir)
         if args.source_name is None:
-            args.source_name = Path(next(iter(train_dirs.values()))).name
-        gin.bind_parameter("execute_repeated_cv.train_frequency_dirs", train_dirs)
+            args.source_name = Path(next(iter(source_train_dirs.values()))).name
+        gin.bind_parameter("execute_repeated_cv.train_frequency_dirs", target_train_dirs)
         gin.bind_parameter("execute_repeated_cv.test_frequency", args.test_frequency)
         gin.bind_parameter("execute_repeated_cv.test_frequency_dir", str(args.test_frequency_dir))
         return True
@@ -239,26 +260,49 @@ def main(my_args=tuple(sys.argv[1:])):
             source_config_dir = source_run_from_dir(source_dir) / "repetition_0" / "fold_0"
         gin.parse_config_file(source_config_dir / "train_config.gin")
         _apply_target_split_reference(args, source_config_loaded=True)
+        source_configured_mixed = _configured_mixed_frequency_assignments()
         mixed_paired = _bind_mixed_frequency_assignments(
-            args, source_config_loaded=True, paired_fold_eval=paired_fold_eval
+            args,
+            source_config_loaded=True,
+            paired_fold_eval=paired_fold_eval,
+            cross_hospital_mixed_eval=args.cross_hospital_mixed_eval,
         )
         if paired_fold_eval:
             source_run, source_checkpoints = validate_source_run(source_dir)
             file_names = resolve_gin_value(gin.query_parameter("preprocess.file_names"))
             vars = resolve_gin_value(gin.query_parameter("preprocess.vars"))
             if mixed_paired:
-                configured = _configured_mixed_frequency_assignments()
-                source_data_dir = Path(next(iter(configured[0].values())))
+                configured = source_configured_mixed or _configured_mixed_frequency_assignments()
+                source_train_dirs = {
+                    key: Path(value) for key, value in configured[0].items()
+                }
+                source_data_dir = Path(next(iter(source_train_dirs.values())))
                 target_data_dir = args.test_frequency_dir
-                paired_source_seed = args.seed
-                paired_source_frequency_dirs = configured[0]
+                paired_source_frequency_dirs = source_train_dirs
                 paired_target_frequency = args.test_frequency
+                if args.cross_hospital_mixed_eval:
+                    _, target_split_seed = recover_mixed_source_seed(source_dir)
+                    target_train_frequency_dirs = args.target_train_frequency_dirs
+                    target_frequency_view_fingerprint = validate_mixed_target_frequency_views(
+                        target_train_frequency_dirs,
+                        args.test_frequency,
+                        args.test_frequency_dir,
+                        file_names,
+                        vars,
+                    )
+                else:
+                    target_split_seed = None
+                    target_train_frequency_dirs = None
+                    target_frequency_view_fingerprint = None
             else:
                 source_data_dir = args.paired_source_data_dir
                 target_data_dir = data_dir
                 paired_source_seed = args.paired_source_seed
                 paired_source_frequency_dirs = None
                 paired_target_frequency = None
+                target_split_seed = None
+                target_train_frequency_dirs = None
+                target_frequency_view_fingerprint = None
             if not mixed_paired:
                 validate_alignment(
                     source_data_dir,
@@ -274,11 +318,27 @@ def main(my_args=tuple(sys.argv[1:])):
             paired_metadata = {}
             if mixed_paired:
                 paired_metadata = {
-                    "source_seed_status": "manifest_based; seed not used for patient membership",
+                    "source_seed_status": (
+                        "manifest_based; recovered source seed used for target-hospital splits"
+                        if args.cross_hospital_mixed_eval
+                        else "manifest_based; seed not used for patient membership"
+                    ),
                     "train_frequency_dirs": paired_source_frequency_dirs,
                     "target_frequency": paired_target_frequency,
                     "manifest_based": True,
                 }
+            else:
+                target_split_seed = None
+            prepare_kwargs = dict(paired_metadata)
+            if args.cross_hospital_mixed_eval:
+                prepare_kwargs.update(
+                    {
+                        "cross_hospital_mixed_eval": True,
+                        "target_train_frequency_dirs": target_train_frequency_dirs,
+                        "target_split_seed": target_split_seed,
+                        "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+                    }
+                )
             prepare_paired_run(
                 run_dir,
                 source_run,
@@ -286,11 +346,17 @@ def main(my_args=tuple(sys.argv[1:])):
                 str(args.source_name),
                 str(target_name),
                 model,
-                paired_source_seed,
+                args.seed,
                 source_data_dir,
                 target_data_dir,
-                **paired_metadata,
+                **prepare_kwargs,
             )
+            if args.cross_hospital_mixed_eval:
+                validate_cross_hospital_metadata(
+                    run_dir,
+                    target_split_seed=target_split_seed,
+                    target_frequency_view_fingerprint=target_frequency_view_fingerprint,
+                )
         else:
             run_dir = create_run_dir(log_dir)
     elif args.samples and args.source_dir is not None:  # Train model with limited samples and bind existing config
@@ -361,6 +427,8 @@ def main(my_args=tuple(sys.argv[1:])):
         wandb=args.wandb_sweep,
         complete_train=args.complete_train,
         paired_fold_eval=paired_fold_eval,
+        cross_hospital_mixed_eval=args.cross_hospital_mixed_eval,
+        target_split_seed=target_split_seed if paired_fold_eval and mixed_paired else None,
         profile=args.profile,
         profile_interval_seconds=args.profile_interval,
     )
@@ -376,6 +444,8 @@ def main(my_args=tuple(sys.argv[1:])):
         aggregate_results(run_dir, execution_time)
         if paired_fold_eval:
             validate_completed_paired_run(run_dir, require_aggregates=True)
+            if args.cross_hospital_mixed_eval:
+                finalize_cross_hospital_metadata(run_dir, target_split_seed=target_split_seed)
             mark_paired_complete(run_dir)
     except Exception as e:
         if paired_fold_eval:

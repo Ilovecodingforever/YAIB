@@ -26,8 +26,10 @@ from icu_benchmarks.paired_inference import (
     prepare_paired_run,
     repair_gpu_shadowed_target_metadata,
     validate_alignment,
+    validate_cross_hospital_metadata,
     validate_manifest_reconstruction,
     validate_mixed_source_manifests,
+    validate_mixed_target_frequency_views,
     validate_completed_paired_run,
     validate_source_run,
 )
@@ -219,6 +221,144 @@ def test_mixed_paired_binding_recovers_source_assignments_without_using_seed(tmp
     assert args.source_name == "hirid"
 
 
+def test_cli_parses_cross_hospital_mixed_evaluation(tmp_path):
+    target = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
+    for path in target.values():
+        path.mkdir()
+    args = parse_args(
+        [
+            "-d",
+            str(target["1h"]),
+            "-t",
+            "BinaryClassification",
+            "-n",
+            "miiv",
+            "-sn",
+            "hirid_mixed_1h_5min",
+            "--source-dir",
+            str(tmp_path / "source"),
+            "--eval",
+            "--paired-fold-eval",
+            "--cross-hospital-mixed-eval",
+            "--target-train-frequency-dirs",
+            f"1h={target['1h']}",
+            f"5min={target['5min']}",
+            "--test-frequency-dir",
+            f"15min={target['15min']}",
+        ]
+    )
+    assert args.cross_hospital_mixed_eval is True
+    assert set(args.target_train_frequency_dirs) == {"1h", "5min"}
+    with pytest.raises(SystemExit):
+        parse_args(
+            [
+                "-d",
+                str(target["1h"]),
+                "-t",
+                "BinaryClassification",
+                "--eval",
+                "--paired-fold-eval",
+                "--cross-hospital-mixed-eval",
+                "--test-frequency-dir",
+                f"15min={target['15min']}",
+            ]
+        )
+
+
+def test_cross_hospital_target_views_use_independent_cohort_fingerprint(tmp_path):
+    target = {frequency: tmp_path / frequency for frequency in ("1h", "5min", "15min")}
+    target_ids = list(range(100, 120))
+    for path in target.values():
+        path.mkdir()
+        pl.DataFrame({"stay_id": target_ids, "label": [stay_id % 2 for stay_id in target_ids]}).write_parquet(
+            path / "outc.parquet"
+        )
+    fingerprint = validate_mixed_target_frequency_views(
+        {"1h": target["1h"], "5min": target["5min"]},
+        "15min",
+        target["15min"],
+        {"OUTCOME": "outc.parquet"},
+        VARS,
+    )
+    assert len(fingerprint) == 64
+    pl.DataFrame({"stay_id": target_ids, "label": [1 - stay_id % 2 for stay_id in target_ids]}).write_parquet(
+        target["15min"] / "outc.parquet"
+    )
+    with pytest.raises(ValueError, match="different stay IDs or labels"):
+        validate_mixed_target_frequency_views(
+            {"1h": target["1h"], "5min": target["5min"]},
+            "15min",
+            target["15min"],
+            {"OUTCOME": "outc.parquet"},
+            VARS,
+        )
+
+
+def test_cross_hospital_metadata_records_and_validates_target_manifests(tmp_path):
+    source = mixed_source_run(tmp_path / "source")
+    checkpoints = validate_source_run(source)[1]
+    target_dirs = {frequency: tmp_path / "target" / frequency for frequency in ("1h", "5min", "15min")}
+    for path in target_dirs.values():
+        path.mkdir(parents=True)
+        pl.DataFrame({"stay_id": range(100, 120), "label": [value % 2 for value in range(100, 120)]}).write_parquet(
+            path / "outc.parquet"
+        )
+    fingerprint = validate_mixed_target_frequency_views(
+        {"1h": target_dirs["1h"], "5min": target_dirs["5min"]},
+        "15min",
+        target_dirs["15min"],
+        {"OUTCOME": "outc.parquet"},
+        VARS,
+    )
+    output = tmp_path / "cross-output"
+    metadata = prepare_paired_run(
+        output,
+        source,
+        checkpoints,
+        "hirid_mixed_1h_5min",
+        "miiv_15min",
+        "LSTM",
+        1234,
+        tmp_path / "source" / "hirid",
+        target_dirs["15min"],
+        source_seed_status="manifest_based; recovered source seed used for target-hospital splits",
+        train_frequency_dirs={"1h": tmp_path / "source" / "hirid", "5min": tmp_path / "source" / "hirid_5min"},
+        target_frequency="15min",
+        manifest_based=True,
+        cross_hospital_mixed_eval=True,
+        target_train_frequency_dirs={"1h": target_dirs["1h"], "5min": target_dirs["5min"]},
+        target_split_seed=17,
+        target_frequency_view_fingerprint=fingerprint,
+    )
+    assert metadata["evaluation_protocol"] == "cross_hospital_mixed"
+    for repetition in range(PAIRED_REPETITIONS):
+        for fold in range(PAIRED_FOLDS):
+            split = make_single_split_polars(
+                {DataSegment.outcome: outcomes(range(100, 120))}, VARS, 5, repetition, 5, fold, seed=17
+            )
+            rows = [
+                {"seed": 17, "repetition": repetition, "fold": fold, "split": split_name, "stay_id": stay_id}
+                for split_name in ("train", "val", "test")
+                for stay_id in split[split_name][DataSegment.outcome]["stay_id"].to_list()
+            ]
+            manifest_path = output / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame(rows).write_parquet(manifest_path)
+    finalize = run_module.finalize_cross_hospital_metadata
+    finalize(output, target_split_seed=17)
+    validate_cross_hospital_metadata(
+        output,
+        target_split_seed=17,
+        target_frequency_view_fingerprint=fingerprint,
+    )
+    manifest_path = output / "repetition_0" / "fold_0" / "split_manifest.parquet"
+    manifest_path.write_bytes(manifest_path.read_bytes() + b"changed")
+    with pytest.raises(ValueError, match="manifest changed"):
+        validate_cross_hospital_metadata(
+            output,
+            target_split_seed=17,
+            target_frequency_view_fingerprint=fingerprint,
+        )
 def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monkeypatch):
     root = mixed_source_run(tmp_path)
     target = tmp_path / "hirid_15min"
@@ -271,6 +411,84 @@ def test_mixed_paired_cv_routes_all_folds_and_uses_recovered_seed(tmp_path, monk
     assert train_calls[0] == root / "repetition_0" / "fold_0"
     assert train_calls[-1] == root / "repetition_4" / "fold_4"
     assert all(call["test_frequency_dir"] == target for call in preprocess_calls)
+
+
+def test_cross_hospital_mixed_cv_uses_target_seed_without_source_manifest(tmp_path, monkeypatch):
+    root = mixed_source_run(tmp_path)
+    target_train = {"1h": tmp_path / "miiv", "5min": tmp_path / "miiv_5min"}
+    target_test = tmp_path / "miiv_15min"
+    output = tmp_path / "paired-output"
+    target_outcomes = outcomes(range(100, 120))
+    preprocess_calls = []
+    train_calls = []
+
+    gin.bind_parameter("preprocess.file_names", {DataSegment.outcome: "outc.parquet"})
+    gin.bind_parameter("preprocess.preprocessor", object)
+    gin.bind_parameter("preprocess.use_static", False)
+    gin.bind_parameter("preprocess.vars", VARS)
+
+    def fake_preprocess(*args, **kwargs):
+        preprocess_calls.append((args, kwargs))
+        split = make_single_split_polars(
+            {DataSegment.outcome: target_outcomes},
+            VARS,
+            5,
+            kwargs["repetition_index"],
+            5,
+            kwargs["fold_index"],
+            seed=kwargs["seed"],
+        )
+        rows = []
+        for split_name in ("train", "val", "test"):
+            rows.extend(
+                {
+                    "seed": kwargs["seed"],
+                    "repetition": kwargs["repetition_index"],
+                    "fold": kwargs["fold_index"],
+                    "split": split_name,
+                    "stay_id": stay_id,
+                }
+                for stay_id in split[split_name][DataSegment.outcome]["stay_id"].to_list()
+            )
+        Path(kwargs["split_manifest_path"]).parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(rows).write_parquet(kwargs["split_manifest_path"])
+        return object()
+
+    def fake_train(data, log_dir, source_dir, **kwargs):
+        train_calls.append(Path(source_dir))
+        (log_dir / "test_metrics.json").write_text(json.dumps({"AUC": 0.5, "PR": 0.2}))
+        return 0.0
+
+    monkeypatch.setattr(cross_validation, "preprocess_mixed_frequency_data", fake_preprocess)
+    monkeypatch.setattr(cross_validation, "train_common", fake_train)
+    monkeypatch.setattr(cross_validation, "aggregate_results", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        cross_validation,
+        "validate_manifest_data_paths",
+        lambda *args, **kwargs: pytest.fail("cross-hospital evaluation must not validate source IDs against target IDs"),
+    )
+    cross_validation.execute_repeated_cv(
+        target_test,
+        output,
+        seed=1234,
+        eval_only=True,
+        load_weights=True,
+        source_dir=root,
+        mode=RunMode.classification,
+        cpu=True,
+        paired_fold_eval=True,
+        cross_hospital_mixed_eval=True,
+        target_split_seed=17,
+        train_frequency_dirs=target_train,
+        test_frequency="15min",
+        test_frequency_dir=target_test,
+    )
+    assert len(preprocess_calls) == len(train_calls) == 25
+    assert {kwargs["seed"] for _, kwargs in preprocess_calls} == {17}
+    assert all(args[0] == target_train for args, _ in preprocess_calls)
+    assert all(kwargs["source_split_manifest_path"] is None for _, kwargs in preprocess_calls)
+    assert all(kwargs["test_frequency_dir"] == target_test for _, kwargs in preprocess_calls)
+    assert train_calls[0] == root / "repetition_0" / "fold_0"
 
 
 def test_manifest_provenance_prevents_resume_after_source_manifest_change(tmp_path):

@@ -204,6 +204,32 @@ def _outcomes(data_dir: Path, file_names: dict[str, str] | None, vars: dict[str,
     return outcome.group_by(group).agg(pl.col(label).max().alias(label)).sort(group)
 
 
+def validate_mixed_target_frequency_views(
+    train_frequency_dirs: dict[str, Path],
+    test_frequency: str,
+    test_frequency_dir: Path,
+    file_names: dict[str, str] | None,
+    vars: dict[str, Any],
+) -> str:
+    """Validate target-hospital views and return a stable outcome-cohort fingerprint."""
+    frequency_dirs = {**train_frequency_dirs, test_frequency: Path(test_frequency_dir)}
+    outcomes = {frequency: _outcomes(path, file_names, vars) for frequency, path in frequency_dirs.items()}
+    group = vars[VarType.group]
+    label = vars[VarType.label]
+    canonical = outcomes[next(iter(outcomes))].select([group, label]).sort(group).rows()
+    for frequency, outcome in outcomes.items():
+        observed = outcome.select([group, label]).sort(group).rows()
+        if observed != canonical:
+            raise ValueError(
+                f"Target frequency {frequency!r} has different stay IDs or labels from the canonical target view."
+            )
+    payload = {
+        frequency: outcome.select([group, label]).sort(group).to_dict(as_series=False)
+        for frequency, outcome in sorted(outcomes.items())
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _split_ids(outcome: pl.DataFrame, vars: dict[str, Any], seed: int, repetition: int, fold: int) -> dict[str, set]:
     group = vars[VarType.group]
     data = make_single_split_polars(
@@ -311,6 +337,10 @@ def _request_metadata(
     train_frequency_dirs: dict[str, Path] | None = None,
     target_frequency: str | None = None,
     manifest_based: bool = False,
+    cross_hospital_mixed_eval: bool = False,
+    target_train_frequency_dirs: dict[str, Path] | None = None,
+    target_split_seed: int | None = None,
+    target_frequency_view_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     metadata = {
         "protocol": PAIRED_PROTOCOL,
@@ -357,6 +387,28 @@ def _request_metadata(
             for repetition in range(PAIRED_REPETITIONS)
             for fold in range(PAIRED_FOLDS)
         }
+    if cross_hospital_mixed_eval:
+        source_hospital = _hospital(str(source_name))
+        target_hospital = _hospital(str(target_name))
+        if source_hospital is None or target_hospital is None or source_hospital == target_hospital:
+            raise ValueError(
+                "Cross-hospital mixed evaluation requires recognized and different source/target hospitals."
+            )
+        if target_train_frequency_dirs is None or target_split_seed is None:
+            raise ValueError("Cross-hospital mixed evaluation requires target frequency directories and split seed.")
+        metadata.update(
+            {
+                "evaluation_protocol": "cross_hospital_mixed",
+                "cross_hospital_mixed_eval": True,
+                "source_hospital": source_hospital,
+                "target_hospital": target_hospital,
+                "target_train_frequency_dirs": {
+                    key: str(Path(value).resolve()) for key, value in target_train_frequency_dirs.items()
+                },
+                "target_split_seed": int(target_split_seed),
+                "target_frequency_view_fingerprint": target_frequency_view_fingerprint,
+            }
+        )
     return metadata
 
 
@@ -375,6 +427,10 @@ def prepare_paired_run(
     train_frequency_dirs: dict[str, Path] | None = None,
     target_frequency: str | None = None,
     manifest_based: bool = False,
+    cross_hospital_mixed_eval: bool = False,
+    target_train_frequency_dirs: dict[str, Path] | None = None,
+    target_split_seed: int | None = None,
+    target_frequency_view_fingerprint: str | None = None,
 ) -> dict[str, Any]:
     """Create or validate a resumable paired output directory."""
     run_dir = Path(run_dir)
@@ -391,6 +447,10 @@ def prepare_paired_run(
         train_frequency_dirs=train_frequency_dirs,
         target_frequency=target_frequency,
         manifest_based=manifest_based,
+        cross_hospital_mixed_eval=cross_hospital_mixed_eval,
+        target_train_frequency_dirs=target_train_frequency_dirs,
+        target_split_seed=target_split_seed,
+        target_frequency_view_fingerprint=target_frequency_view_fingerprint,
     )
     metadata_path = run_dir / "paired_eval_metadata.json"
     if run_dir.exists() and any(run_dir.iterdir()):
@@ -410,6 +470,70 @@ def prepare_paired_run(
         "evaluation_timestamp": datetime.now(timezone.utc).isoformat(),
         "status": "in_progress",
     }
+    metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+    return metadata
+
+
+def _target_split_manifest_metadata(run_dir: Path, target_split_seed: int) -> dict[str, dict[str, Any]]:
+    manifests = {}
+    for repetition, fold in sorted(_expected_fold_keys()):
+        path = Path(run_dir) / f"repetition_{repetition}" / f"fold_{fold}" / "split_manifest.parquet"
+        if not path.is_file():
+            raise ValueError(f"Missing target-hospital split manifest: {path}")
+        _, _, seed, manifest_repetition, manifest_fold = load_split_manifest(
+            path, expected_repetition=repetition, expected_fold=fold
+        )
+        if seed != target_split_seed:
+            raise ValueError(f"Target split seed mismatch in {path}: expected {target_split_seed}, got {seed}")
+        key = f"repetition_{repetition}/fold_{fold}"
+        manifests[key] = {
+            "path": str(path.resolve()),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "seed": seed,
+            "repetition": manifest_repetition,
+            "fold": manifest_fold,
+        }
+    return manifests
+
+
+def validate_cross_hospital_metadata(
+    run_dir: Path,
+    *,
+    target_split_seed: int,
+    target_frequency_view_fingerprint: str,
+) -> None:
+    """Validate persisted cross-hospital split identity before resuming a run."""
+    metadata_path = Path(run_dir) / "paired_eval_metadata.json"
+    metadata = _read_json(metadata_path)
+    if metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+        raise ValueError(f"Existing paired output is not a cross-hospital mixed evaluation: {run_dir}")
+    if metadata.get("target_split_seed") != int(target_split_seed):
+        raise ValueError(f"Target split seed changed for existing paired output: {run_dir}")
+    if metadata.get("target_frequency_view_fingerprint") != target_frequency_view_fingerprint:
+        raise ValueError(f"Target frequency-view cohort changed for existing paired output: {run_dir}")
+    saved_manifests = metadata.get("target_split_manifests")
+    if saved_manifests is None:
+        return
+    expected = {f"repetition_{repetition}/fold_{fold}" for repetition, fold in sorted(_expected_fold_keys())}
+    if set(saved_manifests) != expected:
+        raise ValueError(f"Existing target split provenance is incomplete: {run_dir}")
+    for key, identity in saved_manifests.items():
+        path = Path(identity["path"])
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != identity["sha256"]:
+            raise ValueError(f"Existing target split manifest changed: {key}")
+        _, _, seed, repetition, fold = load_split_manifest(path)
+        expected_repetition, expected_fold = (int(part.split("_")[1]) for part in key.split("/"))
+        if (seed, repetition, fold) != (target_split_seed, expected_repetition, expected_fold):
+            raise ValueError(f"Existing target split manifest metadata changed: {key}")
+
+
+def finalize_cross_hospital_metadata(run_dir: Path, *, target_split_seed: int) -> dict[str, Any]:
+    """Record target-hospital manifest identities after all folds have materialized."""
+    metadata_path = Path(run_dir) / "paired_eval_metadata.json"
+    metadata = _read_json(metadata_path)
+    if metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+        raise ValueError(f"Cannot finalize non-cross-hospital paired output: {run_dir}")
+    metadata["target_split_manifests"] = _target_split_manifest_metadata(run_dir, target_split_seed)
     metadata_path.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
     return metadata
 

@@ -2,13 +2,15 @@
 set -euo pipefail
 
 # Manifest-based paired 5x5 evaluation for mixed-frequency YAIB models.
-# Default: DRY RUN. Only same-hospital targets are supported.
+# Default: DRY RUN and same-hospital targets. Set TARGET_HOSPITALS explicitly
+# to include cross-hospital mixed-frequency evaluation.
 # Expected training layout:
 #   $LOGS/hirid_mixed/hirid_mixed_1h_5min/Mortality24/LSTM/<timestamp>/
 #   $LOGS/miiv_mixed/miiv_mixed_1h_15min/Mortality24/GRUD/<timestamp>/
 #
 # Selection:
 #   HOSPITALS="hirid miiv"      (default)
+#   TARGET_HOSPITALS="$HOSPITALS" (default; target hospitals to evaluate)
 #   MODELS="ALL"                (default; discover model folders)
 #   SOURCE_CONFIGS="ALL"        (default; discover frequency pairs)
 #   TARGET_FREQUENCIES="1h 15min 5min" (default)
@@ -23,6 +25,7 @@ DRY_RUN="${DRY_RUN:-1}"
 CPU="${CPU:-0}"
 DIAGNOSE="${DIAGNOSE:-0}"
 HOSPITALS="${HOSPITALS:-hirid miiv}"
+TARGET_HOSPITALS="${TARGET_HOSPITALS:-$HOSPITALS}"
 MODELS="${MODELS:-ALL}"
 SOURCE_CONFIGS="${SOURCE_CONFIGS:-ALL}"
 TARGET_FREQUENCIES="${TARGET_FREQUENCIES:-1h 15min 5min}"
@@ -141,12 +144,12 @@ source_runs() {
 # Only used with DRY_RUN=0. Validates that skipping a completed evaluation is safe.
 # The actual CLI still enforces provenance on new and resumed evaluations.
 output_status() {
-  local output="$1" source_run="$2" source_config="$3" target="$4" model="$5" frequency="$6" target_dir="$7"
-  "$YAIB_PYTHON" - "$output" "$source_run" "$source_config" "$target" "$model" "$frequency" "$target_dir" "$EVAL_SEED" <<'PY'
+  local output="$1" source_run="$2" source_config="$3" target="$4" model="$5" frequency="$6" target_dir="$7" cross_hospital="$8"
+  "$YAIB_PYTHON" - "$output" "$source_run" "$source_config" "$target" "$model" "$frequency" "$target_dir" "$EVAL_SEED" "$cross_hospital" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 from icu_benchmarks.paired_inference import validate_completed_paired_run, checkpoint_file
-out, source, source_name, target, model, frequency, target_dir, seed = sys.argv[1:]
+out, source, source_name, target, model, frequency, target_dir, seed, cross_hospital = sys.argv[1:]
 out, source = Path(out), Path(source)
 if not out.exists() or not any(out.iterdir()):
     print("new"); sys.exit(0)
@@ -165,6 +168,9 @@ try:
     }
     if any(metadata.get(key) != value for key, value in checks.items()):
         raise ValueError("run identity or evaluation settings differ")
+    if cross_hospital == "1" and metadata.get("evaluation_protocol") != "cross_hospital_mixed":
+        print("resume")
+        sys.exit(0)
     source_manifests = metadata["source_manifests"]
     checkpoint_hashes = metadata["checkpoint_sha256"]
     if len(source_manifests) != 25 or len(checkpoint_hashes) != 25:
@@ -205,6 +211,10 @@ selected=0
 cd -- "$REPO_DIR"
 for hospital in $HOSPITALS; do
   case "$hospital" in hirid|miiv) ;; *) echo "ERROR: unsupported hospital: $hospital" >&2; exit 2 ;; esac
+  for target_hospital in $TARGET_HOSPITALS; do
+    case "$target_hospital" in hirid|miiv) ;; *) echo "ERROR: unsupported target hospital: $target_hospital" >&2; exit 2 ;; esac
+    cross_hospital=0
+    [[ "$hospital" == "$target_hospital" ]] || cross_hospital=1
   for config_dir in "$LOGS/${hospital}_mixed"/"${hospital}_mixed_"*; do
     [[ -d "$config_dir" ]] || continue
     source_config="$(basename "$config_dir")"
@@ -233,9 +243,9 @@ for hospital in $HOSPITALS; do
         run_tag="$(basename "$run_dir")"
         for freq in $TARGET_FREQUENCIES; do
           case "$freq" in
-            1h) target="$hospital" ;;
-            15min) target="${hospital}_15min" ;;
-            5min) target="${hospital}_5min" ;;
+            1h) target="$target_hospital" ;;
+            15min) target="${target_hospital}_15min" ;;
+            5min) target="${target_hospital}_5min" ;;
             *) echo "ERROR: unsupported test frequency: $freq" >&2; exit 2 ;;
           esac
           [[ -z "$ONLY" || "$ONLY" == "$source_config:$model:$target" ]] || continue
@@ -247,11 +257,26 @@ for hospital in $HOSPITALS; do
             continue
           fi
           output="$PAIRED_LOGS/${hospital}_mixed/$source_config/$TASK/$model/$run_tag/$target"
+          target_train_args=()
+          if (( cross_hospital )); then
+            for train_frequency in ${pair//_/ }; do
+              case "$train_frequency" in
+                1h) train_dataset="$target_hospital" ;;
+                15min) train_dataset="${target_hospital}_15min" ;;
+                5min) train_dataset="${target_hospital}_5min" ;;
+                *) echo "ERROR: unsupported source training frequency: $train_frequency" >&2; exit 2 ;;
+              esac
+              target_train_args+=("$train_frequency=$DATA_ROOT/$train_dataset")
+            done
+          fi
           cmd=("$YAIB_CLI" evaluate \
             -d "$target_dir" -n "$target" -t "$TASK_CONFIG" -tn "$TASK" -m "$model" \
             -sn "$source_config" --source-dir "$run_dir" --paired-fold-eval \
             --test-frequency-dir "$freq=$target_dir" \
             --paired-run-dir "$output" -l "$PAIRED_LOGS" -s "$EVAL_SEED")
+          if (( cross_hospital )); then
+            cmd+=(--cross-hospital-mixed-eval --target-train-frequency-dirs "${target_train_args[@]}")
+          fi
           if [[ "$CPU" == 1 ]]; then
             cmd+=(--cpu)
           fi
@@ -262,7 +287,7 @@ for hospital in $HOSPITALS; do
             planned=$((planned + 1))
             continue
           fi
-          if ! status="$(output_status "$output" "$run_dir" "$source_config" "$target" "$model" "$freq" "$target_dir")"; then
+          if ! status="$(output_status "$output" "$run_dir" "$source_config" "$target" "$model" "$freq" "$target_dir" "$cross_hospital")"; then
             echo "FAILED: output validation: $output" >&2
             failed=$((failed + 1))
             continue
@@ -283,6 +308,7 @@ for hospital in $HOSPITALS; do
         done
       done
     done
+  done
   done
 done
 

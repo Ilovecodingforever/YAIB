@@ -53,6 +53,8 @@ def execute_repeated_cv(
     wandb: bool = False,
     complete_train: bool = False,
     paired_fold_eval: bool = False,
+    cross_hospital_mixed_eval: bool = False,
+    target_split_seed: Optional[int] = None,
     train_frequency_dirs: Optional[dict[str, Path]] = None,
     test_frequency: Optional[str] = None,
     test_frequency_dir: Optional[Path] = None,
@@ -101,6 +103,10 @@ def execute_repeated_cv(
         validate_source_run(source_dir)
         cv_repetitions_to_train = PAIRED_REPETITIONS
         cv_folds_to_train = PAIRED_FOLDS
+        if cross_hospital_mixed_eval and target_split_seed is None:
+            raise ValueError("Cross-hospital mixed evaluation requires the recovered target split seed")
+    elif cross_hospital_mixed_eval:
+        raise ValueError("Cross-hospital mixed evaluation requires paired fold evaluation")
     elif not cv_repetitions_to_train:
         cv_repetitions_to_train = cv_repetitions
     if not paired_fold_eval and not cv_folds_to_train:
@@ -123,20 +129,24 @@ def execute_repeated_cv(
         raise ValueError("Mixed-frequency mode does not support reference-based splitting.")
     if mixed_frequency:
         log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "mixed_frequency.json").write_text(
-            json.dumps(
+        mixed_metadata = {
+            "train_frequency_dirs": {key: str(value) for key, value in train_frequency_dirs.items()},
+            "test_frequency": test_frequency,
+            "test_frequency_dir": str(test_frequency_dir),
+        }
+        if cross_hospital_mixed_eval:
+            mixed_metadata.update(
                 {
-                    "train_frequency_dirs": {key: str(value) for key, value in train_frequency_dirs.items()},
-                    "test_frequency": test_frequency,
-                    "test_frequency_dir": str(test_frequency_dir),
-                },
-                indent=2,
-                sort_keys=True,
+                    "cross_hospital_mixed_eval": True,
+                    "target_split_seed": target_split_seed,
+                }
             )
+        (log_dir / "mixed_frequency.json").write_text(
+            json.dumps(mixed_metadata, indent=2, sort_keys=True)
             + "\n"
         )
     source_run = source_run_from_dir(source_dir) if paired_fold_eval else None
-    if paired_fold_eval and mixed_frequency:
+    if paired_fold_eval and mixed_frequency and not cross_hospital_mixed_eval:
         validate_mixed_source_manifests(source_dir)
         validate_manifest_data_paths(
             source_dir,
@@ -195,6 +205,13 @@ def execute_repeated_cv(
                 else:
                     if mode != RunMode.classification:
                         raise ValueError("Mixed-frequency mode currently supports classification only.")
+                    # Cross-hospital mixed evaluation reconstructs target splits
+                    # with the source manifest seed; `seed` remains the
+                    # evaluation RNG used by the model code.
+                    # `train_frequency_dirs` are target-hospital views here:
+                    # preprocessing statistics are fitted from their target
+                    # train/validation partitions only, then applied to the
+                    # target test-frequency view.
                     data = preprocess_mixed_frequency_data(
                         train_frequency_dirs,
                         test_frequency=test_frequency,
@@ -205,7 +222,7 @@ def execute_repeated_cv(
                         vars=resolve_gin_value(gin.query_parameter("preprocess.vars")),
                         modality_mapping=_query_gin("preprocess.modality_mapping", {}),
                         selected_modalities=_query_gin("preprocess.selected_modalities", ["all"]),
-                        seed=seed,
+                        seed=target_split_seed if cross_hospital_mixed_eval else seed,
                         debug=debug,
                         cv_repetitions=cv_repetitions,
                         repetition_index=repetition,
@@ -221,7 +238,9 @@ def execute_repeated_cv(
                             / f"repetition_{repetition}"
                             / f"fold_{fold_index}"
                             / "split_manifest.parquet"
-                            if paired_fold_eval
+                            if paired_fold_eval and not cross_hospital_mixed_eval
+                            else repetition_fold_dir / "split_manifest.parquet"
+                            if paired_fold_eval and cross_hospital_mixed_eval and (repetition_fold_dir / "split_manifest.parquet").is_file()
                             else None
                         ),
                     )

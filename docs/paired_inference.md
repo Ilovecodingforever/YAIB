@@ -79,3 +79,21 @@ DRY_RUN=0 SEED=0 MODELS="LSTM GRUD Transformer" \
   ./run_remaining_yaib_inference_conda.sh
 ```
 
+### 5×5 test splits and cross-hospital comparability
+
+YAIB uses nested 5×5 cross-validation for these experiments. Five outer folds define the test partitions, and five inner folds define train/validation partitions within each outer training set. This produces 25 trained checkpoints and 25 test evaluations, but only five distinct outer test partitions.
+
+The five checkpoint evaluations within an outer fold share the same test patients and are therefore correlated. The reported `std` is YAIB's existing standard-error-like aggregation over 25 results, not a measure based on 25 independent test samples. Statistical comparisons should account for this dependence.
+
+**Within-hospital evaluation:** The model is evaluated on the original source-hospital test patients. Mixed-frequency paired evaluation reuses the saved source split manifests, preserving patient assignments across frequency representations.
+
+**Cross-hospital evaluation:** Source-hospital patient assignments cannot be applied to a different hospital. The target hospital is independently partitioned using YAIB's existing stratified cross-validation algorithm, with the corresponding repetition/fold indices and splitting seed.
+
+Using the same seed and algorithm should reproduce identical target partitions across experiments when cohort membership, labels, patient ordering, and split configuration are unchanged. However, this is not guaranteed solely by matching seed values.
+
+Repeated cross-validation allows us to characterize performance variability across patient partitions. Identical target test partitions are not required to obtain valid performance estimates, but they are preferable for direct paired comparisons between training configurations because they reduce variation caused by test-set composition.
+
+Therefore, comparisons between single-frequency and mixed-frequency training should distinguish verified fold-paired evaluations from comparisons based only on aggregate metrics.
+
+The evaluation protocol should record the source seed, target split configuration, target cohort identity, and, where available, target split manifests or fingerprints to support reproducibility and comparison with historical experiments.
+

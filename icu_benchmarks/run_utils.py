@@ -191,6 +191,24 @@ def build_parser() -> ArgumentParser:
         help="Exactly one held-out test frequency directory, for example: 15min=PATH.",
     )
     parser.add_argument(
+        "--target-train-frequency-dirs",
+        nargs="+",
+        metavar="FREQUENCY=PATH",
+        help=(
+            "Target-hospital training-frequency directories for --cross-hospital-mixed-eval, "
+            "for example: 1h=PATH 5min=PATH."
+        ),
+    )
+    parser.add_argument(
+        "--cross-hospital-mixed-eval",
+        default=False,
+        action=BOA,
+        help=(
+            "Evaluate a mixed-frequency source run on a different hospital using independently reconstructed "
+            "target-hospital 5x5 splits. Requires --target-train-frequency-dirs."
+        ),
+    )
+    parser.add_argument(
         "--profile",
         default=False,
         action=BOA,
@@ -213,7 +231,9 @@ def parse_args(args: Sequence[str]) -> Namespace:
     if parsed.profile_interval <= 0:
         parser.error("--profile-interval must be positive")
     mixed_paired = parsed.paired_fold_eval and (
-        parsed.train_frequency_dirs is not None or parsed.test_frequency_dir is not None
+        parsed.train_frequency_dirs is not None
+        or parsed.target_train_frequency_dirs is not None
+        or parsed.test_frequency_dir is not None
     )
     if parsed.train_frequency_dirs is not None or parsed.test_frequency_dir is not None:
         if parsed.train_frequency_dirs is None and not (parsed.paired_fold_eval and parsed.test_frequency_dir is not None):
@@ -239,9 +259,34 @@ def parse_args(args: Sequence[str]) -> Namespace:
             parser.error("mixed-frequency mode does not support --complete-train")
         if parsed.split_reference_outcomes_path is not None:
             parser.error("mixed-frequency mode does not support reference-based splitting")
+    if parsed.target_train_frequency_dirs is not None:
+        if not parsed.cross_hospital_mixed_eval:
+            parser.error("--target-train-frequency-dirs requires --cross-hospital-mixed-eval")
+        parsed.target_train_frequency_dirs = _parse_frequency_dirs(
+            parsed.target_train_frequency_dirs, parser, "--target-train-frequency-dirs", minimum=2
+        )
+    if parsed.cross_hospital_mixed_eval:
+        if not parsed.paired_fold_eval:
+            parser.error("--cross-hospital-mixed-eval requires --paired-fold-eval")
+        if parsed.train_frequency_dirs is not None:
+            parser.error(
+                "cross-hospital mixed evaluation uses --target-train-frequency-dirs; "
+                "do not pass --train-frequency-dirs"
+            )
+        if parsed.target_train_frequency_dirs is None or parsed.test_frequency_dir is None:
+            parser.error(
+                "cross-hospital mixed evaluation requires --target-train-frequency-dirs and --test-frequency-dir"
+            )
+    elif parsed.target_train_frequency_dirs is not None:
+        parser.error("--target-train-frequency-dirs requires --cross-hospital-mixed-eval")
     paired_options_used = any(
         value is not None
-        for value in (parsed.paired_source_seed, parsed.paired_source_data_dir, parsed.paired_run_dir)
+        for value in (
+            parsed.paired_source_seed,
+            parsed.paired_source_data_dir,
+            parsed.paired_run_dir,
+            parsed.target_train_frequency_dirs,
+        )
     )
     if parsed.paired_fold_eval:
         if not parsed.eval:
