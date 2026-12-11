@@ -2,7 +2,7 @@
 set -euo pipefail
 # Canonical paired 5x5 inference workflow. No inference is launched by default.
 DRY_RUN="${DRY_RUN:-1}"
-MODELS="${MODELS:-LSTM}"
+MODELS="${MODELS:-LSTM GRU Transformer}"
 SOURCE_DATASETS="${SOURCE_DATASETS:-hirid hirid_15min hirid_5min miiv miiv_15min miiv_5min}"
 TARGET_DATASETS="${TARGET_DATASETS:-hirid hirid_15min hirid_5min miiv miiv_15min miiv_5min}"
 INCLUDE_MATCHED="${INCLUDE_MATCHED:-1}"
@@ -17,6 +17,7 @@ LOGS="${LOGS:-$ROOT/logs}"
 DATA_ROOT="${DATA_ROOT:-$ROOT/data/mortality24}"
 PAIRED_LOGS="${PAIRED_LOGS:-$ROOT/logs_paired_5x5}"
 TASK="${TASK:-Mortality24}"
+CPU="${CPU:-0}"
 
 if [[ "$DRY_RUN" != "1" && ! -x "$YAIB_CLI" ]]; then
   echo "ERROR: icu-benchmarks not found or not executable: $YAIB_CLI" >&2
@@ -25,6 +26,9 @@ fi
 if [[ "$DRY_RUN" != "1" && -z "$SEED" ]]; then
   echo "ERROR: set SEED to the verified seed used by the selected source training run." >&2
   exit 1
+fi
+if [[ "$CPU" != 0 && "$CPU" != 1 ]]; then
+  echo "ERROR: CPU must be 0 or 1" >&2; exit 2
 fi
 contains() {
   local haystack=" $1 " needle=" $2 "
@@ -127,7 +131,9 @@ run_eval() {
     -l "$PAIRED_LOGS" -sn "$source" -n "$target"
     --source-dir "$checkpoint" --paired-source-data-dir "$source_data"
     --paired-run-dir "$output")
-
+  if [[ "$CPU" == 1 ]]; then
+    cmd+=(--cpu)
+  fi
   if [[ "$DRY_RUN" == "1" ]]; then
     printf 'DRY RUN: '
     printf '%q ' "${cmd[@]}"
